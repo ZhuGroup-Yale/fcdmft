@@ -17,6 +17,7 @@ from pyscf.mp.ump2 import get_nocc, get_nmo, get_frozen_mask
 
 from fcdmft.rpa.mol.rpa import RPA
 from fcdmft.gw.minimax.minimax_rpa import get_frequency_minimax_grid
+from fcdmft.gw.minimax.minimax_aux import get_frequency_aux_minimax_grid
 from fcdmft.ac.grids import _get_scaled_legendre_roots
 from fcdmft.gw.mol.ugw_ac import get_rho_response, _mo_energy_without_core, _mo_without_core
 
@@ -57,7 +58,7 @@ def kernel(rpa, mo_energy, mo_coeff, Lpq=None, nw=None):
                 Lpq = rpa.ao2mo(mo_coeff)
 
     # Grids for integration on imaginary axis
-    freqs, wts = rpa.get_grids(nw=nw, mo_energy=mo_energy)
+    freqs, wts = rpa.get_grids(nw=nw, mo_energy=mo_energy, mo_coeff=mo_coeff)
 
     # Compute HF exchange energy (EXX)
     e_hf = rpa.get_ehf()
@@ -257,6 +258,8 @@ class URPA(RPA):
         if self.frozen is not None:
             log.info('frozen orbitals = %s', str(self.frozen))
         log.info('grid type = %s', self.grids_alg)
+        if self.grids_alg == 'aux_minimax':
+            log.info('auxiliary minimax beta_aux = %g Ha^-1', self.beta_aux)
         # TODO: add outcore
         # log.info('outcore mode = %s', self.outcore)
         # if self.outcore is True:
@@ -339,7 +342,7 @@ class URPA(RPA):
             logger.warn(self, 'Memory may not be enough!')
             raise NotImplementedError
 
-    def get_grids(self, alg=None, nw=None, mo_energy=None):
+    def get_grids(self, alg=None, nw=None, mo_energy=None, mo_coeff=None, mo_occ=None):
         """Generate grids for integration.
 
         Parameters
@@ -350,6 +353,15 @@ class URPA(RPA):
             number of grids, by default None
         mo_energy : double 2d array, optional
             orbital energy, used for minimax grids, by default None
+        mo_coeff : double 3d array, optional
+            orbital coefficients, used by aux_minimax to exclude exact padding
+        mo_occ : double 2d array, optional
+            orbital occupations, used by aux_minimax to validate padding
+
+        Notes
+        -----
+        aux_minimax uses self.beta_aux (default 24000 Ha^-1), independently of SCF smearing.
+        Convergence tests for both nw and beta_aux for metallic systems are needed.
 
         Returns
         -------
@@ -374,6 +386,14 @@ class URPA(RPA):
             )
             E_range = E_max / E_min
             freqs, wts = get_frequency_minimax_grid(nw, E_range)
+        elif alg == 'aux_minimax':
+            nw = 30 if nw is None else nw
+            if mo_coeff is None:
+                mo_coeff = _mo_without_core(self, self._scf.mo_coeff)
+            if mo_occ is None:
+                frozen_mask = self.get_frozen_mask()
+                mo_occ = [np.asarray(self._scf.mo_occ[s])[frozen_mask[s]] for s in range(2)]
+            freqs, wts = get_frequency_aux_minimax_grid(nw, mo_energy, mo_coeff, mo_occ, beta_aux=self.beta_aux)
         else:
             raise NotImplementedError('Grids algorithm not implemented!')
 

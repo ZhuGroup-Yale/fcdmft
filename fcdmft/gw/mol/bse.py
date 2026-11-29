@@ -555,7 +555,7 @@ def bse_davidson(
 
     Lia = [np.ascontiguousarray(Lpq[s][:, : nocc[s], nocc[s] :]) for s in range(nspin)]
     Laa = [np.ascontiguousarray(Lpq[s][:, nocc[s] :, nocc[s] :]) for s in range(nspin)]
-    Lii_bar, Lia_bar = _get_lpq_bar_by_block(
+    Lii_bar, Lia_bar = bse.get_lpq_bar_by_block(
         nocc=nocc, mo_energy=mo_energy, Lii=[Lpq[s][:, : nocc[s], : nocc[s]] for s in range(nspin)], Lia=Lia
     )
 
@@ -608,7 +608,7 @@ def bse_davidson(
     while iter < max_iter:
         lib.logger.info(bse, '\nBSE Davidson #%d iteration, ntri= %d , nprod= %d .', iter + 1, ntri, nprod)
         if not TDA:
-            apb_prod[nprod:ntri, :], amb_prod[nprod:ntri, :], contract_work_this_iter = _bse_contraction(
+            apb_prod[nprod:ntri, :], amb_prod[nprod:ntri, :], contract_work_this_iter = bse.contract(
                 multi=multi,
                 nocc=nocc,
                 mo_energy=mo_energy,
@@ -620,7 +620,7 @@ def bse_davidson(
                 TDA=False,
             )
         else:
-            apb_prod[nprod:ntri, :], _, contract_work_this_iter = _bse_contraction(
+            apb_prod[nprod:ntri, :], _, contract_work_this_iter = bse.contract(
                 multi=multi,
                 nocc=nocc,
                 mo_energy=mo_energy,
@@ -1005,7 +1005,7 @@ def bse_lanczos(bse, multi, u1=None, core_orbs=None, nsteps=100):
 
     Lia = [np.ascontiguousarray(bse.Lpq[s][:, : nocc[s], nocc[s] :]) for s in range(nspin)]
     Laa = [np.ascontiguousarray(bse.Lpq[s][:, nocc[s] :, nocc[s] :]) for s in range(nspin)]
-    Lii_bar, Lia_bar = _get_lpq_bar_by_block(
+    Lii_bar, Lia_bar = bse.get_lpq_bar_by_block(
         nocc=nocc, mo_energy=mo_energy, Lii=[bse.Lpq[s][:, : nocc[s], : nocc[s]] for s in range(nspin)], Lia=Lia
     )
 
@@ -1031,7 +1031,7 @@ def bse_lanczos(bse, multi, u1=None, core_orbs=None, nsteps=100):
         u1 = np.random.random(full_dim) - 0.5
         u1 = u1 / np.linalg.norm(u1)
 
-    apb_u1, _, _ = _bse_contraction(
+    apb_u1, _, _ = bse.contract(
         multi=multi,
         nocc=nocc,
         mo_energy=mo_energy,
@@ -1067,7 +1067,7 @@ def bse_lanczos(bse, multi, u1=None, core_orbs=None, nsteps=100):
         lib.logger.debug(bse, 'BSE Lanczos #%d iteration', step + 1)
         if TDA is False:
             # x = (A - B) v_j - beta_{j-1} u_{j-1}
-            _, amb_v, _ = _bse_contraction(
+            _, amb_v, _ = bse.contract(
                 multi=multi,
                 nocc=nocc,
                 mo_energy=mo_energy,
@@ -1086,7 +1086,7 @@ def bse_lanczos(bse, multi, u1=None, core_orbs=None, nsteps=100):
             # x = x - alpha u_j
             sla.blas.daxpy(u, x, a=-alphas[step])
             # y = (A + B) x
-            y, _, _ = _bse_contraction(
+            y, _, _ = bse.contract(
                 multi=multi,
                 nocc=nocc,
                 mo_energy=mo_energy,
@@ -1111,7 +1111,7 @@ def bse_lanczos(bse, multi, u1=None, core_orbs=None, nsteps=100):
         else:
             # TDA approximation
             # v = A u_j - beta_{j-1} u_{j-1}
-            v, _, _ = _bse_contraction(
+            v, _, _ = bse.contract(
                 multi=multi,
                 nocc=nocc,
                 mo_energy=mo_energy,
@@ -1896,6 +1896,31 @@ class BSE(lib.StreamObject):
         self.X_vec = None  # X block of eigenvector (excitation)
         self.Y_vec = None  # Y block of eigenvector (de-excitation)
         return
+
+    def get_lpq_bar_by_block(self, nocc, mo_energy, Lii, Lia):
+        """Build screened DF factors used by iterative solvers.
+
+        Periodic subclasses override this hook to add long-wavelength
+        screening while retaining the molecular Davidson and Lanczos
+        implementations.
+        """
+        return _get_lpq_bar_by_block(
+            nocc=nocc, mo_energy=mo_energy, Lii=Lii, Lia=Lia,
+        )
+
+    def contract(self, multi, nocc, mo_energy, Lia, Laa, Lii_bar,
+                 Lia_bar, tri_vec, TDA=False):
+        """Apply the BSE matrix to trial vectors.
+
+        This indirection is intentionally small: molecular BSE keeps its
+        existing contraction, and periodic subclasses need only override the
+        interaction-specific operation.
+        """
+        return _bse_contraction(
+            multi=multi, nocc=nocc, mo_energy=mo_energy, Lia=Lia,
+            Laa=Laa, Lii_bar=Lii_bar, Lia_bar=Lia_bar,
+            tri_vec=tri_vec, TDA=TDA,
+        )
 
     def dump_flags(self):
         """Dump BSE flags."""

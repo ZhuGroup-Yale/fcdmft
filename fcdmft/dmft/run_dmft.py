@@ -159,6 +159,36 @@ def dmft_abinitio():
     nocc_act_low = None # number of lowest occ orbs treated by MRCI
     nvir_act_high = None # number of highest vir orbs treated by MRCI
 
+    # DMRG parameters to segment large DMRG calculations
+    # full scheme: compression + gf
+    load_cps_dir = None
+    save_cps_dir = None
+    gf_mat_idxs = None
+    add_rem = '+-'
+    read_gf_site = False
+
+    # 3-step scheme:
+    # step 1: compression
+    # load_cps_dir = None
+    # save_cps_dir = './cps_mps'
+    # gf_mat_idxs = []
+    # read_gf_site = False
+
+    # step 2: compute gf [k, k:] and [k:, k] (repeat for all k and both add and rem)
+    # load_cps_dir = './cps_mps'
+    # save_cps_dir = None
+    # add_rem = '+'
+    # gf_mat_idxs = [k]
+    # save_gf = True
+    # read_gf_site = False
+
+    # step 3: combine gf from multiple calculations
+    # load_cps_dir = './cps_mps'
+    # save_cps_dir = None
+    # gf_mat_idxs = None
+    # read_gf = True
+    # read_gf_site = True
+
     ### Finishing parameter settings ###
 
     # read hcore
@@ -209,8 +239,8 @@ def dmft_abinitio():
         mesh = [0,1]
         center_list = lib.cartesian_prod((mesh, mesh, mesh))[1:]
         spin, nkpts, nao, nao = hcore_k.shape
-        hcore_k_TA = np.zeros((len(center_list), spin, nkpts, nao, nao), dtype=np.complex)
-        JK_k_TA = np.zeros((len(center_list), spin, nkpts, nao, nao), dtype=np.complex)
+        hcore_k_TA = np.zeros((len(center_list), spin, nkpts, nao, nao), dtype=np.complex128)
+        JK_k_TA = np.zeros((len(center_list), spin, nkpts, nao, nao), dtype=np.complex128)
         for i in range(len(center_list)):
             center = center_list[i]
 
@@ -301,6 +331,11 @@ def dmft_abinitio():
         mydmft.dyn_corr_method = dyn_corr_method
         mydmft.nvir_act_high = nvir_act_high
         mydmft.nocc_act_low = nocc_act_low
+        mydmft.load_cps_dir = load_cps_dir
+        mydmft.save_cps_dir = save_cps_dir
+        mydmft.gf_mat_idxs = gf_mat_idxs
+        mydmft.add_rem = add_rem
+        mydmft.read_gf_site = read_gf and read_gf_site
         if nocc_act_low is not None:
             assert (nocc_act_low <= nocc_act)
         if nvir_act_high is not None:
@@ -340,16 +375,16 @@ def dmft_abinitio():
 
         # Get impurity DOS (production run)
         #ldos = mydmft.get_ldos_imp(freqs, eta)
- 
+
         # Get lattice DOS (production run)
         ldos, ldos_gw = mydmft.get_ldos_latt(freqs, eta)
         spin = mydmft.spin
- 
+
         filename = 'mu-%0.3f_n-%0.2f_%d-%d_eta-%.2f_d-%.2f_%s'%(
                     mu,occupancy,nval,nbath,eta*Ha2eV,delta,solver_type)
         if rank == 0:
             write.write_dos(filename, freqs_comp, ldos, occupancy=occupancy)
- 
+
         if mydmft.gw_dmft:
             filename = 'mu-%0.3f_n-%0.2f_%d-%d_eta-%.2f_d-%.2f_gw'%(
                         mu,occupancy,nval,nbath,eta*Ha2eV,delta)

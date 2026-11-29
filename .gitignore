@@ -76,6 +76,7 @@ target/
 
 # Jupyter Notebook
 .ipynb_checkpoints
+/examples/winter_school/**/notebook-results/
 
 # IPython
 profile_default/

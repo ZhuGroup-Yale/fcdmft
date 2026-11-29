@@ -1,18 +1,18 @@
-import time, sys, os, h5py
+from functools import reduce
+import sys, os, h5py
 import numpy as np
 from scipy import linalg
 
 from pyscf.lib import logger
-from pyscf import lib, gto, ao2mo, cc
-from fcdmft import solver
+from pyscf import lib, gto, ao2mo, cc, scf as pyscf_scf
+from fcdmft.dmft._mpi import comm
 from fcdmft.solver import scf_mu as scf
-from mpi4py import MPI
+from fcdmft.utils import cholesky
 
 einsum = lib.einsum
 
-rank = MPI.COMM_WORLD.Get_rank()
-size = MPI.COMM_WORLD.Get_size()
-comm = MPI.COMM_WORLD
+rank = comm.rank
+size = comm.size
 
 fci_ = False
 try:
@@ -26,9 +26,9 @@ except:
 Impurity solver interfaces for DMFT calculation
 '''
 
-def mf_kernel(himp, eri_imp, mu, nao, dm0, max_mem, verbose=logger.NOTE):
+def mf_kernel(himp, eri_imp, mu, nao, dm0, max_mem, verbose=logger.NOTE, nelec=None):
     '''
-    HF calculation with fixed chemical potential and fluctuating occupancy
+    HF calculation at fixed chemical potential, or fixed (nalpha, nbeta) when mu is None.
 
     Args:
         himp : (spin, nimp, nimp) ndarray
@@ -44,9 +44,12 @@ def mf_kernel(himp, eri_imp, mu, nao, dm0, max_mem, verbose=logger.NOTE):
     mol = gto.M()
     mol.verbose = verbose
     mol.incore_anyway = True
+    if mu is None:
+        mol.nelectron = sum(nelec)
+        mol.spin = nelec[0] - nelec[1]
     mol.build()
     if spin == 1:
-        mf = scf.RHF(mol, mu)
+        mf = pyscf_scf.RHF(mol) if mu is None else scf.RHF(mol, mu)
         mf.max_memory = max_mem
         mf.mo_energy = np.zeros([n])
         mf.max_cycle = 100
@@ -85,7 +88,7 @@ def mf_kernel(himp, eri_imp, mu, nao, dm0, max_mem, verbose=logger.NOTE):
             mf.max_cycle = 1
             mf.kernel(dm)
     else:
-        mf = scf.UHF(mol, mu)
+        mf = scf.UHFNOMU(mol) if mu is None else scf.UHF(mol, mu)
         mf.max_memory = max_mem
         mf.mo_energy = np.zeros([2,n])
         mf.max_cycle = 100
@@ -267,7 +270,7 @@ def cas_ccsd(mf, freqs, delta, nimp=None, composite=True, thresh=5e-3, nvir_act=
              cc_gmres_tol=1e-3, local=False, load_cc=False, save_cas=False, thresh2=None,
              nocc_act_low=None, nvir_act_high=None):
     from fcdmft.solver.casno import make_casno_cc
-    from fcdmft.solver import mpiccgf as ccgf
+    from fcdmft.solver.ccgf import CCGF
 
     # Full CCSD
     mycc = cc.CCSD(mf)
@@ -325,7 +328,7 @@ def cas_ccsd(mf, freqs, delta, nimp=None, composite=True, thresh=5e-3, nvir_act=
     # Full and CAS CCGF for self-energy composite method
     if composite:
         if thresh2 is None:
-            gf = ccgf.CCGF(mycc, tol=cc_gmres_tol)
+            gf = CCGF(mycc, tol=cc_gmres_tol)
             orbs = range(len(mf.mo_energy))
             g_ip = gf.ipccsd_mo(orbs, orbs, freqs.conj(), delta).conj()
             g_ea = gf.eaccsd_mo(orbs, orbs, freqs, delta)
@@ -360,7 +363,7 @@ def cas_ccsd(mf, freqs, delta, nimp=None, composite=True, thresh=5e-3, nvir_act=
                 feri.close()
             comm.Barrier()
 
-            gf = ccgf.CCGF(cc_cas_2, tol=cc_gmres_tol)
+            gf = CCGF(cc_cas_2, tol=cc_gmres_tol)
             orbs = range(len(mf_cas_2.mo_energy))
             g_ip = gf.ipccsd_mo(orbs, orbs, freqs.conj(), delta).conj()
             g_ea = gf.eaccsd_mo(orbs, orbs, freqs, delta)
@@ -397,7 +400,7 @@ def cas_ccsd(mf, freqs, delta, nimp=None, composite=True, thresh=5e-3, nvir_act=
         dm_cas = cc_cas.make_rdm1()
         dm_cas_ao = np.dot(mf_cas.mo_coeff, np.dot(dm_cas, mf_cas.mo_coeff.T))
 
-        gf = ccgf.CCGF(cc_cas, tol=cc_gmres_tol)
+        gf = CCGF(cc_cas, tol=cc_gmres_tol)
         orbs = range(len(mf_cas.mo_energy))
         g_ip = gf.ipccsd_mo(orbs, orbs, freqs.conj(), delta).conj()
         g_ea = gf.eaccsd_mo(orbs, orbs, freqs, delta)
@@ -442,7 +445,7 @@ def cas_uccsd(mf, freqs, delta, nimp=None, composite=True, thresh=5e-3, nvir_act
               save_cas=False, thresh2=None):
     from fcdmft.solver import ucc_eri
     from fcdmft.solver.casno import make_casno_ucc
-    from fcdmft.solver import mpiuccgf as uccgf
+    from fcdmft.solver.uccgf import UCCGF
 
     # Full UCCSD
     mycc = cc.UCCSD(mf)
@@ -507,7 +510,7 @@ def cas_uccsd(mf, freqs, delta, nimp=None, composite=True, thresh=5e-3, nvir_act
     # Full and CAS CCGF for self-energy composite method
     if composite:
         if thresh2 is None:
-            gf = uccgf.UCCGF(mycc, tol=cc_gmres_tol)
+            gf = UCCGF(mycc, tol=cc_gmres_tol)
             orbs = range(len(mf.mo_energy[0]))
             g_ip = gf.ipccsd_mo(orbs, orbs, freqs.conj(), delta).conj()
             g_ea = gf.eaccsd_mo(orbs, orbs, freqs, delta)
@@ -548,7 +551,7 @@ def cas_uccsd(mf, freqs, delta, nimp=None, composite=True, thresh=5e-3, nvir_act
                 feri.close()
             comm.Barrier()
 
-            gf = uccgf.UCCGF(cc_cas_2, tol=cc_gmres_tol)
+            gf = UCCGF(cc_cas_2, tol=cc_gmres_tol)
             orbs = range(len(mf_cas_2.mo_energy[0]))
             g_ip = gf.ipccsd_mo(orbs, orbs, freqs.conj(), delta).conj()
             g_ea = gf.eaccsd_mo(orbs, orbs, freqs, delta)
@@ -593,7 +596,7 @@ def cas_uccsd(mf, freqs, delta, nimp=None, composite=True, thresh=5e-3, nvir_act
         for s in range(2):
             dm_cas_ao[s] = np.dot(mf_cas.mo_coeff[s], np.dot(dm_cas[s], mf_cas.mo_coeff[s].T))
 
-        gf = uccgf.UCCGF(cc_cas, tol=cc_gmres_tol)
+        gf = UCCGF(cc_cas, tol=cc_gmres_tol)
         orbs = range(len(mf_cas.mo_energy[0]))
         g_ip = gf.ipccsd_mo(orbs, orbs, freqs.conj(), delta).conj()
         g_ea = gf.eaccsd_mo(orbs, orbs, freqs, delta)
@@ -687,11 +690,59 @@ def cas_hf(mf, freqs, delta, nimp=None, nvir_act=None, nocc_act=None):
     dm_cas_ao = mf_cas.make_rdm1()
     return mf_cas, no_coeff, gf_hf, gf_hf_cas, dm_ao, dm_cas_ao
 
+
+def do_cd(full_eri):
+    try:
+        cd = cholesky.cholesky(full_eri, tau=1e-5, dimQ=250)
+    except:
+        if rank == 0:
+            print('cderi tau=1e-5 fails, switch to tau=5e-5')
+        cd = cholesky.cholesky(full_eri, tau=5e-5, dimQ=350)
+    cderi = cd.kernel()
+    return cderi
+
+
+def gw_gf(mf, freqs, delta, nao, is_metal=False):
+    if isinstance(mf, scf.RHF):
+        nimp = len(mf.mo_energy)
+        eri = ao2mo.restore(1, mf._eri, nimp)
+        full_eri = eri
+        cderi = do_cd(full_eri)
+        cderi = cderi.reshape(-1, nimp, nimp)
+        naux = cderi.shape[0]
+
+        Lpq_ao = cderi.copy()
+        ijslice = (0, nimp, 0, nimp)
+        mo = np.array(mf.mo_coeff, order='F')
+        Lpq = None
+        from pyscf.ao2mo import _ao2mo
+        Lpq = _ao2mo.nr_e2(Lpq_ao, mo, ijslice, aosym='s1', mosym='s1', out=Lpq)
+        Lpq = Lpq.reshape(naux, nimp, nimp)
+        from fcdmft.gw.mol.gw_gf import GWGF
+        gw = GWGF(mf)
+        gw.eta = delta
+        gw.fullsigma = True
+        gw.rdm = True
+        gw.omega = freqs
+        gf = gw.kernel(Lpq=Lpq, omega=freqs, is_metal=is_metal)[0]
+        rdm = gw.make_rdm1()
+        rdm = reduce(np.dot, (mf.mo_coeff, rdm, mf.mo_coeff.T))
+        rdm = rdm[np.newaxis]
+        for iw in range(len(freqs)):
+            gf[:, :, iw] = reduce(np.dot, (mf.mo_coeff, gf[:, :, iw], mf.mo_coeff.T))
+        gf = gf[np.newaxis]
+    else:
+        raise NotImplementedError
+
+    return gf[:, :nao, :nao], rdm[:, :nao, :nao]
+
+
 def cc_gf(mf, freqs, delta, ao_orbs=None, gmres_tol=1e-4, nimp=None,
           cas=False, casno='gw', composite=True, thresh=5e-3, nvir_act=None,
-          nocc_act=None, save_gf=False, read_gf=False, load_cas=False):
+          nocc_act=None, save_gf=False, read_gf=False, load_cas=False,
+          MOR=False, omega_mor_ip=None, omega_mor_ea=None):
     '''Calculate CCSD GF matrix in the AO basis'''
-    from fcdmft.solver import mpiccgf as ccgf
+    from fcdmft.solver.ccgf import CCGF
 
     if ao_orbs is None:
         nmo = mf.mo_coeff.shape[0]
@@ -767,7 +818,7 @@ def cc_gf(mf, freqs, delta, ao_orbs=None, gmres_tol=1e-4, nimp=None,
         feri.close()
     comm.Barrier()
 
-    gf = ccgf.CCGF(mycc, tol=gmres_tol)
+    gf = CCGF(mycc, tol=gmres_tol)
     if cas:
         orbs = range(len(mf_cas.mo_energy))
         if read_gf:
@@ -780,8 +831,8 @@ def cc_gf(mf, freqs, delta, ao_orbs=None, gmres_tol=1e-4, nimp=None,
             assert(abs(delta0-delta)<1e-5)
             assert(np.max(np.abs(freqs0-freqs))<1e-5)
         else:
-            g_ip = gf.ipccsd_ao(orbs, freqs.conj(), mf_cas.mo_coeff, delta).conj()
-            g_ea = gf.eaccsd_ao(orbs, freqs, mf_cas.mo_coeff, delta)
+            g_ip = gf.ipccsd_ao(orbs, freqs.conj(), mf_cas.mo_coeff, delta, MOR=MOR, omega_mor=omega_mor_ip).conj()
+            g_ea = gf.eaccsd_ao(orbs, freqs, mf_cas.mo_coeff, delta, MOR=MOR, omega_mor=omega_mor_ea)
             gf_cc = g_ip + g_ea
             gf_cc = gf_cc[np.newaxis, ...]
 
@@ -807,8 +858,8 @@ def cc_gf(mf, freqs, delta, ao_orbs=None, gmres_tol=1e-4, nimp=None,
                 gf[s,:,:,iw] = np.linalg.inv(np.linalg.inv(gf_low[s,:,:,iw]) - sigma_full[s,:,:,iw])
     else:
         # Note .conj()'s to make this the retarded GF
-        g_ip = gf.ipccsd_ao(ao_orbs, freqs.conj(), mf.mo_coeff, delta).conj()
-        g_ea = gf.eaccsd_ao(ao_orbs, freqs, mf.mo_coeff, delta)
+        g_ip = gf.ipccsd_ao(ao_orbs, freqs.conj(), mf.mo_coeff, delta, MOR=MOR, omega_mor=omega_mor_ip).conj()
+        g_ea = gf.eaccsd_ao(ao_orbs, freqs, mf.mo_coeff, delta, MOR=MOR, omega_mor=omega_mor_ea)
         gf = g_ip + g_ea
         gf = gf[np.newaxis, ...]
 
@@ -820,7 +871,7 @@ def ucc_gf(mf, freqs, delta, ao_orbs=None, gmres_tol=1e-4, nimp=None,
           save_gf=False, read_gf=False, load_cas=False):
     '''Calculate UCCSD GF matrix in the AO basis'''
     from fcdmft.solver import ucc_eri
-    from fcdmft.solver import mpiuccgf as uccgf
+    from fcdmft.solver.uccgf import UCCGF
 
     if ao_orbs is None:
         nmo = mf.mo_coeff[0].shape[0]
@@ -899,7 +950,7 @@ def ucc_gf(mf, freqs, delta, ao_orbs=None, gmres_tol=1e-4, nimp=None,
         feri.close()
     comm.Barrier()
 
-    gf = uccgf.UCCGF(mycc, tol=gmres_tol)
+    gf = UCCGF(mycc, tol=gmres_tol)
     if cas:
         orbs = range(len(mf_cas.mo_energy[0]))
         if read_gf:
@@ -943,15 +994,69 @@ def ucc_gf(mf, freqs, delta, ao_orbs=None, gmres_tol=1e-4, nimp=None,
 
     return gf[:,:nao,:nao]
 
-def dmrg_gf(mf, freqs, delta, ao_orbs=None, n_threads=7, nimp=None,
+def dmrg_auto_params(n_orb, n_threads=None, reorder_method=None,
+                     gs_bond_dims=None, gs_noises=None, gs_tol=None, gs_n_steps=None,
+                     gf_bond_dims=None, gf_noises=None, gf_tol=None, gf_n_steps=None,
+                     gmres_tol=None, cps_bond_dims=None):
+    '''
+    Fill the DMRG solver parameters left as None from the size of the DMRG problem.
+
+    Values the caller sets are returned unchanged, so explicit settings always win.
+    The bond dimension grows with the number of orbitals in the DMRG problem (impurity + bath,
+    or the active space when cas=True); the ground state is reached through three bond-dimension
+    stages with decreasing noise, then sweeps at the final bond dimension without noise until the
+    energy changes by less than gs_tol. Green's function sweeps use a third of the ground-state
+    bond dimension, and the compressed a^+|0>, a|0> states keep the full ground-state bond dimension.
+
+    Args:
+        n_orb : int, number of orbitals in the DMRG problem
+
+    Returns:
+        dict of the resolved parameters
+    '''
+    m_gs = int(np.clip(round(30 * n_orb, -2), 200, 3000))
+    m_gf = int(max(200, round(m_gs / 3, -2)))
+    if n_threads is None:
+        n_threads = lib.num_threads()
+    if reorder_method is None:
+        reorder_method = 'gaopt'
+    if gs_bond_dims is None:
+        gs_bond_dims = [m_gs // 4] * 4 + [m_gs // 2] * 4 + [m_gs] * 4
+    if gs_noises is None:
+        gs_noises = [1E-4] * 4 + [1E-5] * 4 + [1E-7] * 2 + [0]
+    if gs_tol is None:
+        # the 1-RDM error goes as the square root of the energy error, so 1e-12 Ha gives ~1e-6 in the 1-RDM
+        gs_tol = 1E-12
+    if gs_n_steps is None:
+        gs_n_steps = len(gs_bond_dims) + 10
+    if gf_bond_dims is None:
+        gf_bond_dims = [m_gf // 2] * 2 + [m_gf] * 8
+    if gf_noises is None:
+        gf_noises = [1E-4, 1E-5, 1E-7, 0]
+    if gf_tol is None:
+        gf_tol = 1E-4
+    if gf_n_steps is None:
+        gf_n_steps = len(gf_bond_dims)
+    if gmres_tol is None:
+        gmres_tol = 1E-9
+    if cps_bond_dims is None:
+        cps_bond_dims = [gs_bond_dims[-1]]
+    return dict(n_threads=n_threads, reorder_method=reorder_method,
+                gs_bond_dims=gs_bond_dims, gs_noises=gs_noises, gs_tol=gs_tol, gs_n_steps=gs_n_steps,
+                gf_bond_dims=gf_bond_dims, gf_noises=gf_noises, gf_tol=gf_tol, gf_n_steps=gf_n_steps,
+                gmres_tol=gmres_tol, cps_bond_dims=cps_bond_dims)
+
+
+def dmrg_gf(mf, freqs, delta, ao_orbs=None, n_threads=None, nimp=None,
           cas=False, casno='gw', composite=True, thresh=5e-3, nvir_act=None, nocc_act=None,
-          reorder_method='gaopt', cc_gmres_tol=1e-3, gf_n_steps=10, gs_n_steps=20, gs_tol=1E-13,
-          dmrg_verbose=3, gs_bond_dims=[400, 800, 1500], gf_bond_dims=[500], gf_tol=1E-4,
-          cps_bond_dims=[2000], cps_noises=[0], cps_tol=1E-13, cps_n_steps=20,
-          gmres_tol=1E-9, gs_noises=[1E-3, 1E-5, 1E-7, 1E-11, 0], gf_noises=[1E-4, 1E-7, 0],
+          reorder_method=None, cc_gmres_tol=1e-3, gf_n_steps=None, gs_n_steps=None, gs_tol=None,
+          dmrg_verbose=3, gs_bond_dims=None, gf_bond_dims=None, gf_tol=None,
+          cps_bond_dims=None, cps_noises=[0], cps_tol=1E-7, cps_n_steps=20,
+          gmres_tol=None, gs_noises=None, gf_noises=None,
           n_off_diag_cg=0, load_dir=None, save_dir=None, save_gf=False, read_gf=False, local=True,
-          extra_freqs=None, extra_delta=None, load_cas=False, thresh2=None, dyn_corr_method=None,
-          ncore=0, nvirt=0):
+          extra_freqs=None, extra_delta=None, add_rem='+-', load_cas=False, thresh2=None,
+          dyn_corr_method=None, ncore=0, nvirt=0, load_cps_dir=None, save_cps_dir=None,
+          gf_mat_idxs=None, read_gf_site=False):
     '''Calculate the DMRG GF matrix in the AO basis'''
     from fcdmft.solver.gfdmrg import dmrg_mo_gf
 
@@ -1012,6 +1117,21 @@ def dmrg_gf(mf, freqs, delta, ao_orbs=None, n_threads=7, nimp=None,
         mf_dmrg = mf
         gf_orbs = ao_orbs
 
+    # parameters left as None are chosen from the size of the DMRG problem
+    params = dmrg_auto_params(np.asarray(mf_dmrg.mo_coeff).shape[-1], n_threads=n_threads,
+                              reorder_method=reorder_method, gs_bond_dims=gs_bond_dims, gs_noises=gs_noises,
+                              gs_tol=gs_tol, gs_n_steps=gs_n_steps, gf_bond_dims=gf_bond_dims,
+                              gf_noises=gf_noises, gf_tol=gf_tol, gf_n_steps=gf_n_steps, gmres_tol=gmres_tol,
+                              cps_bond_dims=cps_bond_dims)
+    n_threads, reorder_method = params['n_threads'], params['reorder_method']
+    gs_bond_dims, gs_noises, gs_tol, gs_n_steps = (params[k] for k in
+        ('gs_bond_dims', 'gs_noises', 'gs_tol', 'gs_n_steps'))
+    gf_bond_dims, gf_noises, gf_tol, gf_n_steps = (params[k] for k in
+        ('gf_bond_dims', 'gf_noises', 'gf_tol', 'gf_n_steps'))
+    gmres_tol, cps_bond_dims = params['gmres_tol'], params['cps_bond_dims']
+    if rank == 0:
+        logger.info(mf, 'DMRG parameters (%d orbitals): %s', np.asarray(mf_dmrg.mo_coeff).shape[-1], params)
+
     max_memory = mf.max_memory * 1E6
 
     # set scratch folder
@@ -1029,39 +1149,79 @@ def dmrg_gf(mf, freqs, delta, ao_orbs=None, n_threads=7, nimp=None,
                 os.mkdir(save_dir)
         comm.Barrier()
 
+    # set save_cps_dir folder
+    if save_cps_dir is not None:
+        if rank == 0:
+            if not os.path.isdir(save_cps_dir):
+                os.mkdir(save_cps_dir)
+        comm.Barrier()
+
     if read_gf:
-        fn = 'dmrg_gf.h5'
-        feri = h5py.File(fn, 'r')
-        gf = np.asarray(feri['gf'])
-        dm = np.asarray(feri['dm'])
-        freqs0 = np.asarray(feri['freqs'])
-        delta0 = np.asarray(feri['delta'])
-        feri.close()
-        assert(abs(delta0-delta_cas)<1e-5)
-        assert(np.max(np.abs(freqs0-freqs_cas))<1e-5)
+        if read_gf_site:
+            gf = 0
+            for addit in ['ADD', 'REM']:
+                fn = 'dmrg_gf_%s%s.h5'%(addit, 0)
+                feri = h5py.File(fn, 'r')
+                gf += np.asarray(feri['gf'])
+                dm = np.asarray(feri['dm'])
+                freqs0 = np.asarray(feri['freqs'])
+                delta0 = np.asarray(feri['delta'])
+                feri.close()
+                assert(abs(delta0-delta_cas)<1e-5)
+                assert(np.max(np.abs(freqs0-freqs_cas))<1e-5)
+                for i in range(1, len(gf_orbs)):
+                    fn = 'dmrg_gf_%s%s.h5'%(addit, i)
+                    feri = h5py.File(fn, 'r')
+                    gf += np.asarray(feri['gf'])
+                    feri.close()
+        else:
+            fn = 'dmrg_gf.h5'
+            feri = h5py.File(fn, 'r')
+            gf = np.asarray(feri['gf'])
+            dm = np.asarray(feri['dm'])
+            freqs0 = np.asarray(feri['freqs'])
+            delta0 = np.asarray(feri['delta'])
+            feri.close()
+            assert(abs(delta0-delta_cas)<1e-5)
+            assert(np.max(np.abs(freqs0-freqs_cas))<1e-5)
     else:
         # NOTE: gmres_tol in DMRG-GF measures norm**2
         dm, gf = dmrg_mo_gf(mf_dmrg, freqs=freqs, delta=delta, ao_orbs=gf_orbs, mo_orbs=None,
                        extra_freqs=extra_freqs, extra_delta=extra_delta,
-                       scratch=scratch, add_rem='+-', n_threads=n_threads, reorder_method=reorder_method,
+                       scratch=scratch, add_rem=add_rem, n_threads=n_threads, reorder_method=reorder_method,
                        memory=max_memory, gs_bond_dims=gs_bond_dims, gf_bond_dims=gf_bond_dims,
                        gf_n_steps=gf_n_steps, gs_n_steps=gs_n_steps, gs_tol=gs_tol, gf_noises=gf_noises,
                        gf_tol=gf_tol, gs_noises=gs_noises, gmres_tol=gmres_tol, load_dir=load_dir, save_dir=save_dir,
                        cps_bond_dims=cps_bond_dims, cps_noises=[0], cps_tol=gs_tol, cps_n_steps=gs_n_steps,
                        verbose=dmrg_verbose, mo_basis=False, ignore_ecore=False, n_off_diag_cg=n_off_diag_cg,
-                       mpi=True, dyn_corr_method=dyn_corr_method, ncore=ncore, nvirt=nvirt)
+                       mpi=True, dyn_corr_method=dyn_corr_method, ncore=ncore, nvirt=nvirt,
+                       load_cps_dir=load_cps_dir, save_cps_dir=save_cps_dir, gf_mat_idxs=gf_mat_idxs)
         if gf.ndim == 3:
             gf = gf[np.newaxis, ...]
 
     if save_gf:
         if rank == 0:
-            fn = 'dmrg_gf.h5'
-            feri = h5py.File(fn, 'w')
-            feri['gf'] = np.asarray(gf)
-            feri['dm'] = np.asarray(dm)
-            feri['freqs'] = np.asarray(freqs_cas)
-            feri['delta'] = delta_cas
-            feri.close()
+            if gf_mat_idxs is not None or len(add_rem) == 1:
+                for addit in [['ADD', 'REM'][x =='-'] for x in add_rem]:
+                    for idx in gf_mat_idxs:
+                        # Save one dmrg_gf for every index and for add and rem each to make sure no site missed.
+                        # If gf is sum of add and rem of multiple indices, evenly divide gf to save in
+                        # dmrg_gf_add and dmrg_gf_rem of every index
+                        fn = 'dmrg_gf_%s%s.h5'%(addit, idx)
+                        feri = h5py.File(fn, 'w')
+                        feri['gf'] = np.asarray(gf) / len(add_rem) / len(gf_mat_idxs)
+                        feri['dm'] = np.asarray(dm)
+                        feri['freqs'] = np.asarray(freqs_cas)
+                        feri['delta'] = delta_cas
+                        feri.close()
+            else:
+                fn = 'dmrg_gf.h5'
+                feri = h5py.File(fn, 'w')
+                feri['gf'] = np.asarray(gf)
+                feri['dm'] = np.asarray(dm)
+                feri['freqs'] = np.asarray(freqs_cas)
+                feri['delta'] = delta_cas
+                feri.close()
         comm.Barrier()
     if cas:
         # assemble CASCI Green's function
@@ -1091,15 +1251,17 @@ def dmrg_gf(mf, freqs, delta, ao_orbs=None, n_threads=7, nimp=None,
 
     return gf_full[:,:nao,:nao]
 
-def udmrg_gf(mf, freqs, delta, ao_orbs=None, n_threads=7, nimp=None,
+def udmrg_gf(mf, freqs, delta, ao_orbs=None, n_threads=None, nimp=None,
           cas=False, casno='ucc', composite=True, thresh=5e-3, nvir_act_a=None,
           nocc_act_a=None, nvir_act_b=None, nocc_act_b=None,
-          reorder_method='gaopt', cc_gmres_tol=1e-3, gf_n_steps=10, gs_n_steps=20, gs_tol=1E-13,
-          dmrg_verbose=3, gs_bond_dims=[400, 800, 1500], gf_bond_dims=[500], gf_tol=1E-4,
-          cps_bond_dims=[2000], cps_noises=[0], cps_tol=1E-13, cps_n_steps=20,
-          gmres_tol=1E-9, gs_noises=[1E-3, 1E-5, 1E-7, 1E-11, 0], gf_noises=[1E-4, 1E-7, 0],
+          reorder_method=None, cc_gmres_tol=1e-3, gf_n_steps=None, gs_n_steps=None, gs_tol=None,
+          dmrg_verbose=3, gs_bond_dims=None, gf_bond_dims=None, gf_tol=None,
+          cps_bond_dims=None, cps_noises=[0], cps_tol=1E-7, cps_n_steps=20,
+          gmres_tol=None, gs_noises=None, gf_noises=None,
           n_off_diag_cg=0, load_dir=None, save_dir=None, save_gf=False, read_gf=False, local=True,
-          extra_freqs=None, extra_delta=None, load_cas=False, thresh2=None):
+          extra_freqs=None, extra_delta=None, add_rem='+-', load_cas=False, thresh2=None,
+          load_cps_dir=None, save_cps_dir=None, gf_mat_idxs=None, read_gf_site=False):
+
     '''Calculate the spin-unrestricted DMRG GF matrix in the AO basis'''
     from fcdmft.solver.gfdmrg_sz import dmrg_mo_gf
 
@@ -1152,6 +1314,21 @@ def udmrg_gf(mf, freqs, delta, ao_orbs=None, n_threads=7, nimp=None,
         mf_dmrg = mf
         gf_orbs = ao_orbs
 
+    # parameters left as None are chosen from the size of the DMRG problem
+    params = dmrg_auto_params(np.asarray(mf_dmrg.mo_coeff).shape[-1], n_threads=n_threads,
+                              reorder_method=reorder_method, gs_bond_dims=gs_bond_dims, gs_noises=gs_noises,
+                              gs_tol=gs_tol, gs_n_steps=gs_n_steps, gf_bond_dims=gf_bond_dims,
+                              gf_noises=gf_noises, gf_tol=gf_tol, gf_n_steps=gf_n_steps, gmres_tol=gmres_tol,
+                              cps_bond_dims=cps_bond_dims)
+    n_threads, reorder_method = params['n_threads'], params['reorder_method']
+    gs_bond_dims, gs_noises, gs_tol, gs_n_steps = (params[k] for k in
+        ('gs_bond_dims', 'gs_noises', 'gs_tol', 'gs_n_steps'))
+    gf_bond_dims, gf_noises, gf_tol, gf_n_steps = (params[k] for k in
+        ('gf_bond_dims', 'gf_noises', 'gf_tol', 'gf_n_steps'))
+    gmres_tol, cps_bond_dims = params['gmres_tol'], params['cps_bond_dims']
+    if rank == 0:
+        logger.info(mf, 'DMRG parameters (%d orbitals): %s', np.asarray(mf_dmrg.mo_coeff).shape[-1], params)
+
     max_memory = mf.max_memory * 1E6
 
     # set scratch folder
@@ -1169,36 +1346,76 @@ def udmrg_gf(mf, freqs, delta, ao_orbs=None, n_threads=7, nimp=None,
                 os.mkdir(save_dir)
         comm.Barrier()
 
+    # set save_cps_dir folder
+    if save_cps_dir is not None:
+        if rank == 0:
+            if not os.path.isdir(save_cps_dir):
+                os.mkdir(save_cps_dir)
+        comm.Barrier()
+
     if read_gf:
-        fn = 'dmrg_gf.h5'
-        feri = h5py.File(fn, 'r')
-        gf = np.asarray(feri['gf'])
-        dm = np.asarray(feri['dm'])
-        freqs0 = np.asarray(feri['freqs'])
-        delta0 = np.asarray(feri['delta'])
-        feri.close()
-        assert(abs(delta0-delta_cas)<1e-5)
-        assert(np.max(np.abs(freqs0-freqs_cas))<1e-5)
+        if read_gf_site:
+            gf = 0
+            for addit in ['ADD', 'REM']:
+                fn = 'dmrg_gf_%s%s.h5'%(addit, 0)
+                feri = h5py.File(fn, 'r')
+                gf += np.asarray(feri['gf'])
+                dm = np.asarray(feri['dm'])
+                freqs0 = np.asarray(feri['freqs'])
+                delta0 = np.asarray(feri['delta'])
+                feri.close()
+                assert(abs(delta0-delta_cas)<1e-5)
+                assert(np.max(np.abs(freqs0-freqs_cas))<1e-5)
+                for i in range(1, gf_orbs):
+                    fn = 'dmrg_gf_%s%s.h5'%(addit, i)
+                    feri = h5py.File(fn, 'r')
+                    gf += np.asarray(feri['gf'])
+                    feri.close()
+        else:
+            fn = 'dmrg_gf.h5'
+            feri = h5py.File(fn, 'r')
+            gf = np.asarray(feri['gf'])
+            dm = np.asarray(feri['dm'])
+            freqs0 = np.asarray(feri['freqs'])
+            delta0 = np.asarray(feri['delta'])
+            feri.close()
+            assert(abs(delta0-delta_cas)<1e-5)
+            assert(np.max(np.abs(freqs0-freqs_cas))<1e-5)
     else:
         # NOTE: gmres_tol in DMRG-GF measures norm**2
         dm, gf = dmrg_mo_gf(mf_dmrg, freqs=freqs, delta=delta, ao_orbs=gf_orbs, mo_orbs=None,
                        extra_freqs=extra_freqs, extra_delta=extra_delta,
-                       scratch=scratch, add_rem='+-', n_threads=n_threads, reorder_method=reorder_method,
+                       scratch=scratch, add_rem=add_rem, n_threads=n_threads, reorder_method=reorder_method,
                        memory=max_memory, gs_bond_dims=gs_bond_dims, gf_bond_dims=gf_bond_dims,
                        gf_n_steps=gf_n_steps, gs_n_steps=gs_n_steps, gs_tol=gs_tol, gf_noises=gf_noises,
                        gf_tol=gf_tol, gs_noises=gs_noises, gmres_tol=gmres_tol, load_dir=load_dir, save_dir=save_dir,
                        cps_bond_dims=cps_bond_dims, cps_noises=[0], cps_tol=gs_tol, cps_n_steps=gs_n_steps,
-                       verbose=dmrg_verbose, mo_basis=False, ignore_ecore=False, n_off_diag_cg=n_off_diag_cg, mpi=True)
+                       verbose=dmrg_verbose, mo_basis=False, ignore_ecore=False, n_off_diag_cg=n_off_diag_cg, mpi=True,
+                       load_cps_dir=load_cps_dir, save_cps_dir=save_cps_dir, gf_mat_idxs=gf_mat_idxs)
 
     if save_gf:
         if rank == 0:
-            fn = 'dmrg_gf.h5'
-            feri = h5py.File(fn, 'w')
-            feri['gf'] = np.asarray(gf)
-            feri['dm'] = np.asarray(dm)
-            feri['freqs'] = np.asarray(freqs_cas)
-            feri['delta'] = delta_cas
-            feri.close()
+            if gf_mat_idxs is not None or len(add_rem) == 1:
+                for addit in [['ADD', 'REM'][x =='-'] for x in add_rem]:
+                    for idx in gf_mat_idxs:
+                        # Save one dmrg_gf for every index and for add and rem each to make sure no site missed.
+                        # If gf is sum of add and rem of multiple indices, evenly divide gf to save in
+                        # dmrg_gf_add and dmrg_gf_rem of every index
+                        fn = 'dmrg_gf_%s%s.h5'%(addit, idx)
+                        feri = h5py.File(fn, 'w')
+                        feri['gf'] = np.asarray(gf) / len(add_rem) / len(gf_mat_idxs)
+                        feri['dm'] = np.asarray(dm)
+                        feri['freqs'] = np.asarray(freqs_cas)
+                        feri['delta'] = delta_cas
+                        feri.close()
+            else:
+                fn = 'dmrg_gf.h5'
+                feri = h5py.File(fn, 'w')
+                feri['gf'] = np.asarray(gf)
+                feri['dm'] = np.asarray(dm)
+                feri['freqs'] = np.asarray(freqs_cas)
+                feri['delta'] = delta_cas
+                feri.close()
         comm.Barrier()
 
     if cas:
@@ -1232,6 +1449,52 @@ def udmrg_gf(mf, freqs, delta, ao_orbs=None, n_threads=7, nimp=None,
         logger.info(mf, 'DMRG 1-RDM dn diag = \n %s', dm_cas[1][:nimp,:nimp].diagonal())
 
     return gf_full[:,:nao,:nao]
+
+
+def gw_rdm(mf, nao):
+    from fcdmft.utils import cholesky
+    def do_cd(full_eri):
+        try:
+            cd = cholesky.cholesky(full_eri, tau=1e-5, dimQ=250)
+        except:
+            if rank == 0:
+                print('cderi tau=1e-5 fails, switch to tau=5e-5', flush=True)
+            cd = cholesky.cholesky(full_eri, tau=5e-5, dimQ=350)
+        cderi = cd.kernel()
+        return cderi
+
+    if isinstance(mf, scf.RHF):
+        nimp = len(mf.mo_energy)
+        eri = ao2mo.restore(1, mf._eri, nimp)
+        full_eri = eri
+        cderi = do_cd(full_eri)
+        cderi = cderi.reshape(-1, nimp, nimp)
+        naux = cderi.shape[0]
+        if rank == 0:
+            print('3-index ERI', cderi.shape)
+
+        Lpq_ao = cderi.copy()
+        ijslice = (0, nimp, 0, nimp)
+        mo = np.array(mf.mo_coeff, order='F')
+        Lpq = None
+        from pyscf.ao2mo import _ao2mo
+        Lpq = _ao2mo.nr_e2(Lpq_ao, mo, ijslice, aosym='s1', mosym='s1', out=Lpq)
+        Lpq = Lpq.reshape(naux, nimp, nimp)
+        from fcdmft.gw.mol.gw_gf import GWGF
+        gw_atom = GWGF(mf)
+        gw_atom.eta = 0.001
+        gw_atom.rdm = True
+        gw_atom.fullsigma = True
+        freqs = np.asarray([0])
+        gw_atom.omega = freqs
+        gw_atom.kernel(Lpq=Lpq, omega=freqs)
+        rdm = gw_atom.make_rdm1()
+        rdm = reduce(np.dot, (mf.mo_coeff, rdm, mf.mo_coeff.T))
+    else:
+        raise NotImplementedError
+
+    return rdm[:nao, :nao]
+
 
 def cc_rdm(mf, ao_orbs=None, cas=False, casno='gw', composite=False,
            thresh=5e-3, nvir_act=None, nocc_act=None, load_cas=False):
@@ -1267,6 +1530,62 @@ def cc_rdm(mf, ao_orbs=None, cas=False, casno='gw', composite=False,
         mycc = cc.RCCSD(mf_cas)
     else:
         mycc = cc.RCCSD(mf)
+    mycc.conv_tol = 1e-8
+    mycc.conv_tol_normt = 1e-5
+    mycc.diis_space = 15
+    mycc.max_cycle = 200
+    mycc.verbose = 4
+    rdm = None
+    if rank == 0:
+        mycc.kernel()
+        mycc.solve_lambda()
+        dm = mycc.make_rdm1()
+        if not cas:
+            rdm = np.dot(mf.mo_coeff, np.dot(dm, mf.mo_coeff.T))
+        else:
+            dm_cc_cas = np.dot(mf_cas.mo_coeff, np.dot(dm, mf_cas.mo_coeff.T))
+            ddm = dm_cc_cas - dm_low_cas
+            ddm = np.dot(no_coeff[0], np.dot(ddm, no_coeff[0].T))
+            rdm = dm_low + ddm
+    comm.Barrier()
+    rdm = comm.bcast(rdm,root=0)
+    return rdm[:nao,:nao]
+
+def dc_rdm(mf, ao_orbs=None, cas=False, casno='gw', composite=False,
+           thresh=5e-3, nvir_act=None, nocc_act=None, load_cas=False):
+    from pyscf.cc import dcsd
+    '''Calculate DCSD GF matrix in the AO basis'''
+    if ao_orbs is None:
+        nmo = mf.mo_coeff.shape[0]
+        ao_orbs = range(nmo)
+    nao = len(ao_orbs)
+    nimp = nao
+
+    freqs = np.array([0]); delta = 0.1
+    if cas:
+        if casno == 'gw':
+            mf_cas, no_coeff, gf_low, gf_low_cas, dm_low, dm_low_cas = \
+                        cas_gw(mf, freqs, delta, composite=composite, thresh=thresh,
+                               nvir_act=nvir_act, nocc_act=nocc_act)
+        elif casno == 'cc':
+            assert(not composite)
+            mf_cas, no_coeff, gf_low, gf_low_cas, dm_low, dm_low_cas = \
+                        cas_ccsd(mf, freqs, delta, nimp, composite=composite, thresh=thresh,
+                               nvir_act=nvir_act, nocc_act=nocc_act, load_cc=load_cas)
+        elif casno == 'ci':
+            assert(not composite)
+            mf_cas, no_coeff, gf_low, gf_low_cas, dm_low, dm_low_cas = \
+                        cas_cisd(mf, freqs, delta, nimp, thresh=thresh,
+                               nvir_act=nvir_act, nocc_act=nocc_act)
+        elif casno == 'hf':
+            assert(not composite)
+            mf_cas, no_coeff, gf_low, gf_low_cas, dm_low, dm_low_cas = \
+                        cas_hf(mf, freqs, delta, nimp, nvir_act=nvir_act, nocc_act=nocc_act)
+        else:
+            raise NotImplementedError
+        mycc = dcsd.DCSD(mf_cas)
+    else:
+        mycc = dcsd.DCSD(mf)
     mycc.conv_tol = 1e-8
     mycc.conv_tol_normt = 1e-5
     mycc.diis_space = 15
@@ -1337,10 +1656,10 @@ def ucc_rdm(mf, ao_orbs=None, cas=False, casno='ucc', composite=False,
 
     return dm_ao[0][:nao,:nao] + dm_ao[1][:nao,:nao]
 
-def dmrg_rdm(mf, ao_orbs=None, n_threads=7, cas=False, casno='gw', composite=False,
-             thresh=5e-3, nvir_act=None, nocc_act=None, reorder_method='gaopt',
-             gs_n_steps=20, gs_tol=1E-13, gs_bond_dims=[400, 800, 1500],
-             gs_noises=[1E-3, 1E-5, 1E-7, 1E-11, 0], local=True, load_dir=None, save_dir=None,
+def dmrg_rdm(mf, ao_orbs=None, n_threads=None, cas=False, casno='gw', composite=False,
+             thresh=5e-3, nvir_act=None, nocc_act=None, reorder_method=None,
+             gs_n_steps=None, gs_tol=None, gs_bond_dims=None,
+             gs_noises=None, local=True, load_dir=None, save_dir=None,
              load_cas=False, dyn_corr_method=None, ncore=0, nvirt=0):
     '''Calculate the DMRG GF matrix in the AO basis'''
     from fcdmft.solver.gfdmrg import dmrg_mo_pdm
@@ -1391,6 +1710,18 @@ def dmrg_rdm(mf, ao_orbs=None, n_threads=7, cas=False, casno='gw', composite=Fal
         mf_dmrg = mf
         dm_orbs = ao_orbs
 
+    # parameters left as None are chosen from the size of the DMRG problem
+    params = dmrg_auto_params(np.asarray(mf_dmrg.mo_coeff).shape[-1], n_threads=n_threads,
+                              reorder_method=reorder_method, gs_bond_dims=gs_bond_dims, gs_noises=gs_noises,
+                              gs_tol=gs_tol, gs_n_steps=gs_n_steps)
+    n_threads, reorder_method = params['n_threads'], params['reorder_method']
+    gs_bond_dims, gs_noises, gs_tol, gs_n_steps = (params[k] for k in
+        ('gs_bond_dims', 'gs_noises', 'gs_tol', 'gs_n_steps'))
+    if rank == 0:
+        logger.info(mf, 'DMRG parameters (%d orbitals): %s', np.asarray(mf_dmrg.mo_coeff).shape[-1],
+                    {k: params[k] for k in ('n_threads', 'reorder_method', 'gs_bond_dims', 'gs_noises',
+                                            'gs_tol', 'gs_n_steps')})
+
     max_memory = mf.max_memory * 1E6
 
     # set scratch folder
@@ -1425,10 +1756,10 @@ def dmrg_rdm(mf, ao_orbs=None, n_threads=7, cas=False, casno='gw', composite=Fal
 
     return dm_cas[:nao,:nao]
 
-def udmrg_rdm(mf, ao_orbs=None, n_threads=7, cas=False, casno='ucc', composite=False,
+def udmrg_rdm(mf, ao_orbs=None, n_threads=None, cas=False, casno='ucc', composite=False,
              thresh=5e-3, nvir_act_a=None, nocc_act_a=None, nvir_act_b=None,
-             nocc_act_b=None, reorder_method='gaopt', gs_n_steps=20,
-             gs_tol=1E-13, gs_bond_dims=[400, 800, 1500], gs_noises=[1E-3, 1E-5, 1E-7, 1E-11, 0],
+             nocc_act_b=None, reorder_method=None, gs_n_steps=None,
+             gs_tol=None, gs_bond_dims=None, gs_noises=None,
              load_dir=None, save_dir=None, local=True, load_cas=False):
     '''Calculate the DMRG density matrix in the AO basis'''
     from fcdmft.solver.gfdmrg_sz import dmrg_mo_pdm
@@ -1469,6 +1800,18 @@ def udmrg_rdm(mf, ao_orbs=None, n_threads=7, cas=False, casno='ucc', composite=F
         mf.mol.nelectron = (ne_a, ne_b)
         mf_dmrg = mf
         dm_orbs = ao_orbs
+
+    # parameters left as None are chosen from the size of the DMRG problem
+    params = dmrg_auto_params(np.asarray(mf_dmrg.mo_coeff).shape[-1], n_threads=n_threads,
+                              reorder_method=reorder_method, gs_bond_dims=gs_bond_dims, gs_noises=gs_noises,
+                              gs_tol=gs_tol, gs_n_steps=gs_n_steps)
+    n_threads, reorder_method = params['n_threads'], params['reorder_method']
+    gs_bond_dims, gs_noises, gs_tol, gs_n_steps = (params[k] for k in
+        ('gs_bond_dims', 'gs_noises', 'gs_tol', 'gs_n_steps'))
+    if rank == 0:
+        logger.info(mf, 'DMRG parameters (%d orbitals): %s', np.asarray(mf_dmrg.mo_coeff).shape[-1],
+                    {k: params[k] for k in ('n_threads', 'reorder_method', 'gs_bond_dims', 'gs_noises',
+                                            'gs_tol', 'gs_n_steps')})
 
     max_memory = mf.max_memory * 1E6
 
@@ -1602,8 +1945,8 @@ def fci_rdm(mf, ao_orbs=None):
     fcisol = fci_kernel(mf)
     theFCI = fcisol.FCI
     gs_vector = fcisol.GSvector
-    rdm2 = np.zeros(nmo**4) 
-    theFCI.Fill2RDM(gs_vector, rdm2) 
+    rdm2 = np.zeros(nmo**4)
+    theFCI.Fill2RDM(gs_vector, rdm2)
     rdm2 = rdm2.reshape((nmo,nmo,nmo,nmo))
     rdm_mo = np.einsum('ikkj->ij', rdm2.transpose((0,1,3,2)))/(nmo-1)
     rdm = np.dot(mf.mo_coeff, np.dot(rdm_mo, mf.mo_coeff.T))
@@ -1626,7 +1969,7 @@ def get_gf(hcore, sigma, freqs, delta):
 
     Args:
          hcore : (spin, nao, nao) ndarray
-         sigma : (spin, nao, nao) ndarray
+         sigma : (spin, nao, nao, nw) ndarray
          freqs : (nw) ndarray
          delta : float
 
@@ -1634,10 +1977,39 @@ def get_gf(hcore, sigma, freqs, delta):
          gf : (spin, nao, nao, nw) ndarray
 
     '''
-    nw  = len(freqs)
-    spin, nao, _ = hcore.shape
-    gf = np.zeros([spin,nao, nao, nw], np.complex128)
-    for s in range(spin):
+    nw = len(freqs)
+    nspin, nao, _ = hcore.shape
+    gf = np.zeros(shape=[nspin, nao, nao, nw], dtype=np.complex128)
+    for s in range(nspin):
         for iw, w in enumerate(freqs):
-            gf[s,:,:,iw] = linalg.inv((w+1j*delta)*np.eye(nao)-hcore[s]-sigma[s,:,:,iw])
+            gf[s, :, :, iw] = linalg.inv((w + 1j * delta) * np.eye(nao) - hcore[s] - sigma[s, :, :, iw])
+    return gf
+
+
+def get_gf_k(hcore_k, sigma_k, freqs, delta):
+    """Get k-point Green's function.
+
+    Parameters
+    ----------
+    hcore_k : complex ndarray
+        Hcore matrix in k-MO space
+    sigma_k : complex ndarray
+        self-energy in k-MO space
+    freqs : ndarray
+        frequencies
+    delta : float
+        broadening parameter
+
+    Returns
+    -------
+    gf : complex ndarray
+        Green's function in k-MO space
+    """
+    nw = len(freqs)
+    nspin, nkpts, nao, _ = hcore_k.shape
+    gf = np.zeros(shape=[nspin, nkpts, nao, nao, nw], dtype=np.complex128)
+    for s in range(nspin):
+        for k in range(nkpts):
+            for iw, w in enumerate(freqs):
+                gf[s, k, :, :, iw] = linalg.inv((w + 1j * delta) * np.eye(nao) - hcore_k[s, k] - sigma_k[s, k, :, :, iw])
     return gf
