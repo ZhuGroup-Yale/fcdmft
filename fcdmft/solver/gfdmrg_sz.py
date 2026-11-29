@@ -35,26 +35,30 @@ from block2 import OrbitalOrdering, VectorUInt16, ExpectationAlgorithmTypes
 import time
 import numpy as np
 
+from fcdmft.dmft._mpi import block2_communicator
+
 # Set spin-adapted or non-spin-adapted here
 #SpinLabel = SU2
 SpinLabel = SZ
 
 if SpinLabel == SU2:
+    from block2 import su2 as spin_backend
     from block2.su2 import HamiltonianQC, SimplifiedMPO, Rule, RuleQC, MPOQC
     from block2.su2 import MPSInfo, MPS, MovingEnvironment, DMRG, Linear, IdentityMPO
     from block2.su2 import CASCIMPSInfo, MRCIMPSInfo, ParallelRuleNPDMQC
     from block2.su2 import OpElement, SiteMPO, NoTransposeRule, PDM1MPOQC, Expect
     from block2.su2 import VectorOpElement, LocalMPO, VectorMPS, VectorMovingEnvironment
-    from block2.su2 import MPICommunicator, DeterminantTRIE, UnfusedMPS, PDM2MPOQC, ParallelRulePDM2QC, ParallelRulePDM1QC
+    from block2.su2 import DeterminantTRIE, UnfusedMPS, PDM2MPOQC, ParallelRulePDM2QC, ParallelRulePDM1QC
 else:
+    from block2 import sz as spin_backend
     from block2.sz import HamiltonianQC, SimplifiedMPO, Rule, RuleQC, MPOQC
     from block2.sz import MPSInfo, MPS, MovingEnvironment, DMRG, Linear, IdentityMPO
     from block2.sz import CASCIMPSInfo, MRCIMPSInfo, ParallelRuleNPDMQC
     from block2.sz import OpElement, SiteMPO, NoTransposeRule, PDM1MPOQC, Expect
     from block2.sz import VectorOpElement, LocalMPO, VectorMPS, VectorMovingEnvironment
-    from block2.sz import MPICommunicator, DeterminantTRIE, UnfusedMPS, PDM2MPOQC, ParallelRulePDM2QC, ParallelRulePDM1QC
+    from block2.sz import DeterminantTRIE, UnfusedMPS, PDM2MPOQC, ParallelRulePDM2QC, ParallelRulePDM1QC
 
-MPI = MPICommunicator()
+MPI = block2_communicator(spin_backend)
 
 
 def _print(*args, **kwargs):
@@ -222,10 +226,20 @@ class GFDMRG:
 
     def init_hamiltonian(self, pg, n_sites, n_elec, twos, isym, orb_sym,
                          e_core, h1e, g2e, tol=1E-13, idx=None,
-                         save_fcidump=None):
+                         save_fcidump=None, sym_tol=1E-8):
         """Initialize integrals using h1e, g2e, etc."""
         assert self.fcidump is None
         self.fcidump = FCIDUMP()
+        # h1e built from a k-point sum is symmetric only to rounding (~1e-12): average the two triangles,
+        # but refuse a genuinely non-symmetric h1e
+        for xh1e in (h1e if isinstance(h1e, tuple) else (h1e,)):
+            asym = np.max(np.abs(xh1e - xh1e.T))
+            if asym > sym_tol:
+                raise GFDMRGError("h1e is not symmetric: max |h1e - h1e.T| = %.3e" % asym)
+        if isinstance(h1e, tuple):
+            h1e = tuple(0.5 * (xh1e + xh1e.T) for xh1e in h1e)
+        else:
+            h1e = 0.5 * (h1e + h1e.T)
         if not isinstance(h1e, tuple):
             mh1e = np.zeros((n_sites * (n_sites + 1) // 2))
             k = 0
@@ -348,7 +362,7 @@ class GFDMRG:
 
         # MPO
         tx = time.perf_counter()
-        mpo = MPOQC(self.hamil, QCTypes.Conventional)
+        mpo = MPOQC(self.hamil, QCTypes.NC if self.n_sites == 2 else QCTypes.Conventional)
         mpo = SimplifiedMPO(mpo, RuleQC(), True, True,
                             OpNamesSet((OpNames.R, OpNames.RD)))
         self.mpo_orig = mpo
@@ -671,7 +685,7 @@ class GFDMRG:
             self.mpi.barrier()
 
         if self.mpo_orig is None:
-            mpo = MPOQC(self.hamil, QCTypes.Conventional)
+            mpo = MPOQC(self.hamil, QCTypes.NC if self.n_sites == 2 else QCTypes.Conventional)
             mpo = SimplifiedMPO(mpo, RuleQC(), True, True,
                                 OpNamesSet((OpNames.R, OpNames.RD)))
             self.mpo_orig = mpo
@@ -830,7 +844,9 @@ class GFDMRG:
                                 self.hamil.vacuum, self.target + ops[ii].q_label, self.hamil.basis)
             else:
                 raise RuntimeError("Unsupported dyn corr method %s" % self.dyn_corr_method)
-            rket_info.tag = 'DKET%s%d' % ("A" if addition else "R", idx)
+            # spin in the tag and file names: the alpha and beta runs share the scratch dir, and
+            # save_cps_mps copies after both, so equal names would keep only the beta states
+            rket_info.tag = 'DKET%s%s%d' % ("A" if addition else "R", "a" if alpha else "b", idx)
             rket_info.set_bond_dimension(mps.info.bond_dim)
             if occs is None:
                 if self.verbose >= 2:
@@ -851,7 +867,7 @@ class GFDMRG:
             rket_info.save_mutable()
             rket_info.deallocate_mutable()
             if self.mpi is None or self.mpi.rank == 0:
-                rket_info.save_data(self.scratch + "/DK%s%d_MPS_INFO" % ("A" if addition else "R", ii))
+                rket_info.save_data(self.scratch + "/DK%s%s%d_MPS_INFO" % ("A" if addition else "R", "a" if alpha else "b", ii))
 
             if len(cps_noises) == 1 and cps_noises[0] == 0:
                 pme = None
@@ -889,7 +905,7 @@ class GFDMRG:
                 t = time.perf_counter()
 
                 rket_info = MPSInfo(0)
-                rket_info.load_data(self.scratch + "/DK%s%d_MPS_INFO" % ("A" if addition else "R", ii))
+                rket_info.load_data(self.scratch + "/DK%s%s%d_MPS_INFO" % ("A" if addition else "R", "a" if alpha else "b", ii))
                 rkets[ii] = MPS(rket_info)
                 rkets[ii].load_data()
 
@@ -1433,7 +1449,7 @@ def dmrg_mo_gf(mf, freqs, delta, ao_orbs=None, mo_orbs=None, gmres_tol=1E-7, add
             re_idx = orbital_reorder(h1e, g2e, method=reorder_method)
         else:
             re_idx = orbital_reorder_subspace(h1e, g2e, ncore, nvirt, method=reorder_method)
-        if mpi is not None:
+        if mpi is not None and mpi.size > 1:
             from mpi4py import MPI as MPIPY
             comm = MPIPY.COMM_WORLD
             re_idx = comm.bcast(re_idx, root=0)
@@ -1636,7 +1652,7 @@ def dmrg_mo_pdm(mf, ao_orbs=None, mo_orbs=None, n_threads=8, memory=1E9, verbose
             re_idx = orbital_reorder(h1e, g2e, method=reorder_method)
         else:
             re_idx = orbital_reorder_subspace(h1e, g2e, ncore, nvirt, method=reorder_method)
-        if mpi is not None:
+        if mpi is not None and mpi.size > 1:
             from mpi4py import MPI as MPIPY
             comm = MPIPY.COMM_WORLD
             re_idx = comm.bcast(re_idx, root=0)

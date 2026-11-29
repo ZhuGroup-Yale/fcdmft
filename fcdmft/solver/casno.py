@@ -3,7 +3,6 @@ import pyscf
 import numpy, scipy, copy, h5py
 import numpy as np
 from pyscf.lib import logger
-from fcdmft.gw.mol import gw_gf
 from mpi4py import MPI
 
 rank = MPI.COMM_WORLD.Get_rank()
@@ -1404,6 +1403,7 @@ def _get_veff(dm, eri):
     return JK
 
 if __name__ == '__main__':
+    from fcdmft.gw.mol.gw_ac import GWAC
     mol = gto.Mole()
     mol.atom = [
         ['O' , (0. , 0.     , 0.)],
@@ -1436,14 +1436,15 @@ if __name__ == '__main__':
         eea,cea = mycc.eaccsd(nroots=10)
 
     # GW frozen natural orbitals for CASCI
-    gw = gw_gf.GWGF(mf)
+    gw = GWAC(mf)
     gw.rdm = True
     gw.ac = 'pade'
     gw.fullsigma = True
     gw.eta = 0.2/27.211386
-    omega = np.linspace(-10./27.211386, 10./27.211386, 2)
+    gw.kernel()
+    # make_casno_gw reads gw.gf on the grid of quasiparticle energies (omega_emo)
+    gw.gf = gw.make_gf(gw.mo_energy, eta=gw.eta)[0]
     gw.omega_emo = True
-    gf, gf0, sigma = gw.kernel(omega=omega)
     mf_cas, no_coeff = make_casno_gw(gw, thresh=1e-3, nvir_act=None, nocc_act=None,
                                      ea_no=4, ip_no=None, vno_only=True)
     mycc = cc.CCSD(mf_cas)

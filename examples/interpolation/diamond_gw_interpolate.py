@@ -3,8 +3,7 @@ from pyscf.pbc import df, gto, dft, scf
 from pyscf.pbc.lib import chkfile
 import os
 import matplotlib.pyplot as plt
-from ase.lattice import bulk
-from ase.dft.kpoints import sc_special_points as special_points, get_bandpath
+from ase.dft.kpoints import bandpath, sc_special_points
 from fcdmft.utils import interpolate
 
 '''
@@ -16,6 +15,16 @@ GW Wannier band interpolation:
 
 Note: Currently a k-mesh must be used for constructing Wannier orbitals
 '''
+
+from libdmet.basis_transform import make_basis
+from libdmet.lo import pywannier90
+
+# Load Wannier90 before starting GW. With gfortran on macOS, link Wannier90 to OpenBLAS.
+if os.environ.get('WANNIER90_LIB'):
+    from ctypes import CDLL
+    pywannier90.libwann = CDLL(os.environ['WANNIER90_LIB'])
+if pywannier90.libwann is None:
+    raise ImportError('Set WANNIER90_LIB to the Wannier90 3.x shared-library path.')
 
 cell = gto.Cell()
 cell.build(unit = 'angstrom',
@@ -54,16 +63,16 @@ else:
     kmf.kernel()
 
 # GW@LDA
-from fcdmft.gw.pbc import krgw_gf
-gw = krgw_gf.KRGWGF(kmf)
+from fcdmft.gw.pbc import krgw_ac
+gw = krgw_ac.KRGWAC(kmf)
 gw.eta = 1e-2
 gw.fullsigma = True
 gw.fc = True
 omega = np.linspace(-12./27.211386, 34./27.211386, 231)
-gf, gf0, sigma = gw.kernel(omega=omega, writefile=0)
 
-from libdmet_solid.basis_transform import make_basis
-from libdmet_solid.lo import pywannier90
+gw.kernel()
+gf, gf0, sigma = gw.make_gf(omega=omega, eta=gw.eta)
+
 # valence Wannier orbitals
 num_wann = 8
 keywords = \
@@ -91,14 +100,9 @@ C_ao_lo = make_basis.multiply_basis(C_ao_mo, C_mo_lo)
 nbands = C_ao_lo.shape[-1]
 
 # set up band_kpts
-points = special_points['fcc']
-G = points['G']
-X = points['X']
-W = points['W']
-K = points['K']
-L = points['L']
-band_kpts, kpath, sp_points = get_bandpath([L, G, X, W, K, G], cell.a, npoints=100)
-band_kpts = cell.get_abs_kpts(band_kpts)
+path = bandpath('LGXWKG', cell.a, npoints=100, special_points=sc_special_points['fcc'])
+band_kpts = cell.get_abs_kpts(path.kpts)
+kpath, sp_points, _ = path.get_linear_kpoint_axis()
 
 # get DFT bands for a large k-mesh
 kmesh_L = [6,6,6]

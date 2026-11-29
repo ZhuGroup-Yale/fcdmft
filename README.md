@@ -28,7 +28,7 @@ Features
 	* Coupled-cluster Green's function
 	* Quantum chemistry dynamical DMRG (from block2)
 	* DMRG-MRCI Green's function (from block2)
-	* FCI/ED Green's function (from CheMPS2, for test only)
+	* FCI/ED Green's function
 
 * Molecular and periodic G<sub>0</sub>W<sub>0</sub>
 

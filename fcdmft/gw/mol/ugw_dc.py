@@ -1,22 +1,4 @@
-#!/usr/bin/env python
-# Copyright 2014-2021 The PySCF Developers. All Rights Reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-#
-# Author: Tianyu Zhu <zhutianyu1991@gmail.com>
-#
-
-"""
+'''
 Spin-unrestricted G0W0 double counting self-energy term in GW+DMFT
 
 Method:
@@ -28,243 +10,212 @@ Method:
 Other useful references:
     J. Phys. Chem. Lett. 9, 306 (2018)
     Phys. Rev. B 94, 165109 (2016)
-"""
+'''
 
-import time, h5py
-from functools import reduce
-import numpy
+import h5py
 import numpy as np
+import time
 
 from pyscf import lib
 from pyscf.lib import logger
-from pyscf.ao2mo import _ao2mo
-from pyscf import gto, df, dft, scf
 from pyscf.mp.ump2 import get_nocc, get_nmo, get_frozen_mask
-from pyscf import __config__
-from fcdmft.gw.mol.gw_ac import _get_scaled_legendre_roots, \
-        two_pole, pade_thiele, AC_twopole_full, AC_pade_thiele_full
+
+from fcdmft.ac.grids import _get_scaled_legendre_roots
+from fcdmft.ac.pade import PadeAC
+from fcdmft.ac.two_pole import TwoPoleAC
 from fcdmft.gw.mol.ugw_ac import UGWAC
-from fcdmft.gw.mol.gw_dc import CT_t_to_w
+from fcdmft.gw.mol.gw_dc import get_mo_mask, get_occ_vir_lo, get_rho_response, get_sigma_lo, get_sigma_outcore
 
-einsum = lib.einsum
+from mpi4py import MPI
+rank = MPI.COMM_WORLD.Get_rank()
+size = MPI.COMM_WORLD.Get_size()
+comm = MPI.COMM_WORLD
 
-def kernel(gw, gfomega, Lpq=None, kmf=None, C_mo_lo=None, orbs=None,
-           nw=None, nt=None, verbose=logger.NOTE, small_mem=False):
-    '''
-    Returns:
-       sigma : GW double counting self-energy on real axis
-    '''
-    mf = gw._scf
-    assert(gw.frozen == 0)
 
-    nocca, noccb = gw.nocc
-    nmoa, nmob = gw.nmo
-    nvira = nmoa - nocca
-    nvirb = nmob - noccb
-    assert(gw.ef)
+def kernel(gw, gfomega, Lpq=None, kmf=None, C_mo_lo=None, orbs=None):
+    """Compute GW double counting self-energy on real axis.
+
+    Parameters
+    ----------
+    gw : UGWGF
+        GW object
+    gfomega : double 1d array
+        real frequency grids
+    Lpq : double 3d array or h5py.Dataset
+        three-center density-fitting matrix in LO space
+    kmf : pyscf mean-field object
+        k-space mean-field object
+    C_mo_lo : double or complex 4d array
+        coefficient from MO to LO
+    orbs : list, optional
+        list of orbital indexes, by default None
+
+    Returns
+    -------
+    sigma : complex 4d array
+        GW double counting self-energy on real axis
+    """
+    assert gw.ef is not None
+
+    # local variables for convenience
+    nocc = gw.nocc
+    nmoa = gw.nmo[0]
     ef = gw.ef
+    gfomega = np.asarray(gfomega)
 
     if orbs is None:
         orbs = range(nmoa)
 
-    # Imaginary frequency grids
-    freqs, wts_w = _get_scaled_legendre_roots(nw)
+    # grids for integration on imaginary frequency axis
+    quad_freqs, quad_wts = _get_scaled_legendre_roots(gw.nw)
 
-    # Imaginary time grids
-    time, wts_t = _get_scaled_legendre_roots(nt, x0=1.0)
+    # grids for integration on imaginary time axis
+    quad_time, quad_wts_t = _get_scaled_legendre_roots(gw.nt, x0=1.0)
 
-    eta = gw.eta
-    nomega = len(gfomega)
-    sigma = np.zeros((2,nmoa,nmoa,nomega),dtype=np.complex128)
+    # compute full self-energy on imaginary axis i*[0,iw_cutoff]
+    sigmaI, omega = get_sigma_full(
+        gw, orbs, Lpq, kmf, C_mo_lo, quad_freqs, quad_wts, quad_time, quad_wts_t, iw_cutoff=gw.ac_iw_cutoff
+    )
 
-    # Compute full self-energy on imaginary axis i*[0,iw_cutoff]
-    sigmaI,omega = get_sigma_full(gw, orbs, Lpq, kmf, C_mo_lo,
-                                  freqs, wts_w, time, wts_t, iw_cutoff=5., small_mem=small_mem)
-    fn = 'gw_dc_sigmaI.h5'
-    feri = h5py.File(fn, 'w')
-    feri['sigmaI'] = np.asarray(sigmaI)
-    feri['omega'] = np.asarray(omega)
-    feri.close()
-
-    # Analytic continuation
-    if gw.ac == 'twopole':
-        coeff_a = AC_twopole_full(sigmaI[0], omega, orbs, nocca)
-        coeff_b = AC_twopole_full(sigmaI[1], omega, orbs, noccb)
-    elif gw.ac == 'pade':
-        coeff_a, omega_fit_a = AC_pade_thiele_full(sigmaI[0], omega, npts=18, step_ratio=2.5/3.0)
-        coeff_b, omega_fit_b = AC_pade_thiele_full(sigmaI[1], omega, npts=18, step_ratio=2.5/3.0)
-        omega_fit = omega_fit_a
-    coeff = np.asarray((coeff_a,coeff_b))
-
-    # Compute real-axis self-energy
+    # analytic continuation and real-axis self-energy
+    sigma = np.zeros(shape=[2, nmoa, nmoa, len(gfomega)], dtype=np.complex128)
+    acobj = [None] * 2
     for s in range(2):
-        for p in orbs:
-            for q in orbs:
-                if gw.ac == 'twopole':
-                    sigma[s,p,q] = two_pole(gfomega-ef+1j*eta, coeff[s,:,p-orbs[0],q-orbs[0]])
-                elif gw.ac == 'pade':
-                    sigma[s,p,q] = pade_thiele(gfomega-ef+1j*eta, omega_fit, coeff[s,:,p-orbs[0],q-orbs[0]])
+        if gw.ac == 'twopole':
+            acobj[s] = TwoPoleAC(orbs, nocc[s])
+        elif gw.ac == 'pade':
+            acobj[s] = PadeAC(npts=gw.ac_pade_npts, step_ratio=gw.ac_pade_step_ratio)
+        acobj[s].ac_fit(sigmaI[s], omega, axis=-1)
+        sigma[s][np.ix_(orbs, orbs)] = acobj[s].ac_eval(gfomega - ef + 1j * gw.eta, axis=-1)
 
-    fn = 'imp_ac_coeff.h5'
-    feri = h5py.File(fn, 'w')
-    feri['coeff'] = np.asarray(coeff)
-    feri['fermi'] = np.asarray(ef)
-    feri['omega_fit'] = np.asarray(omega_fit)
-    feri.close()
+    # save GW results
+    gw.sigmaI = sigmaI
+    gw.acobj = acobj
+    gw.coeff = np.asarray((acobj[0].coeff, acobj[1].coeff))
+    gw.omega_fit = acobj[0].omega_fit if gw.ac == 'pade' else None
+
+    if rank == 0 and gw.writefile > 0:
+        with h5py.File('gw_dc_sigmaI.h5', 'w') as feri:
+            feri['sigmaI'] = np.asarray(sigmaI)
+            feri['omega'] = np.asarray(omega)
+
+        with h5py.File('imp_ac_coeff.h5', 'w') as feri:
+            feri['coeff'] = np.asarray(gw.coeff)
+            feri['fermi'] = np.asarray(ef)
+            if gw.omega_fit is not None:
+                feri['omega_fit'] = np.asarray(gw.omega_fit)
 
     return sigma
 
-def get_sigma_full(gw, orbs, Lpq, kmf, C_mo_lo, freqs, wts_w, time, wts_t, iw_cutoff=None, small_mem=False):
-    '''
-    Compute GW correlation self-energy (all elements) in AO basis
-    on imaginary axis
-    '''
-    nocca, noccb = gw.nocc
-    nmoa, nmob = gw.nmo
-    nw = len(freqs)
-    naux = Lpq.shape[0]
-    norbs = len(orbs)
+
+def get_sigma_full(gw, orbs, Lpq, kmf, C_mo_lo, quad_freqs, quad_wts, quad_time, quad_wts_t, iw_cutoff=None):
+    """Compute GW correlation self-energy (all elements) in LO basis on imaginary axis.
+
+    Parameters
+    ----------
+    gw : UGWGF
+        GW object
+    orbs : list
+        list of orbital indexes
+    Lpq : double 3d array or h5py.Dataset
+        three-center density-fitting matrix in LO space
+    kmf : pyscf mean-field object
+        k-space mean-field object
+    C_mo_lo : double or complex 4d array
+        coefficient from MO to LO
+    quad_freqs : double 1d array
+        position of imaginary frequency grids used for integration
+    quad_wts : double 1d array
+        weight of imaginary frequency grids
+    quad_time : double 1d array
+        position of imaginary time grids used for integration
+    quad_wts_t : double 1d array
+        weight of imaginary time grids
+    iw_cutoff : double, optional
+        imaginary grid cutoff for fitting, by default None
+
+    Returns
+    -------
+    sigma : complex 4d array
+        self-energy on the imaginary axis
+    omega : complex 1d array
+        imaginary frequency grids of self-energy
+    """
     ef = gw.ef
+    nquadfreqs = len(quad_freqs)
 
-    print('### computing polarization in imag time and freq domain ###')
-    tchunk = 100
-    n_tchunk = len(time) // tchunk
-    tlist = []; wtslist = []
-    for i in range(n_tchunk):
-        tlist.append(time[i*tchunk:(i+1)*tchunk])
-        wtslist.append(wts_t[i*tchunk:(i+1)*tchunk])
-    if len(time) % tchunk != 0:
-        tlist.append(time[n_tchunk*tchunk:])
-        wtslist.append(wts_t[n_tchunk*tchunk:])
-        n_tchunk += 1
+    # orbital energy and MO -> LO coefficient of all k-points
+    mo_energy = np.asarray(kmf.mo_energy)
+    _, nkpts, nmo = mo_energy.shape
+    nlo = C_mo_lo.shape[-1]
+    mo_lo = np.asarray(C_mo_lo).reshape(2, nkpts, nmo, nlo)
+    mo_occ = np.asarray(kmf.mo_occ)
 
-    # Integration on numerical grids
+    # freeze MOs at each k-point, LOs are not frozen
+    if gw.frozen is None or isinstance(gw.frozen, (int, np.integer)):
+        moidx = [get_mo_mask(nmo, gw.frozen)] * 2
+    else:
+        moidx = [get_mo_mask(nmo, gw.frozen[s]) for s in range(2)]
+    mo_energy = [mo_energy[s][:, moidx[s]].reshape(-1) for s in range(2)]
+    mo_occ = [mo_occ[s][:, moidx[s]].reshape(-1) for s in range(2)]
+    mo_lo = [mo_lo[s][:, moidx[s], :].reshape(-1, nlo) for s in range(2)]
+
+    # integration on numerical grids
     if iw_cutoff is not None:
-        nw_sigma = sum(iw < iw_cutoff for iw in freqs) + 1
+        nw_sigma = sum(quad_freqs < iw_cutoff) + 1
     else:
-        nw_sigma = nw + 1
+        nw_sigma = nquadfreqs + 1
 
-    omega = np.zeros((nw_sigma),dtype=np.complex128)
-    omega[0] = 1j*0.
-    omega[1:] = 1j*freqs[:(nw_sigma-1)]
+    omega = np.zeros(shape=[nw_sigma], dtype=np.complex128)
+    omega[1:] = 1j * quad_freqs[: (nw_sigma - 1)]
 
-    # Compute time-domain density response kernel and transform to freq domain
-    Pi = np.zeros((naux,naux,nw),dtype=np.complex128)
-    for i in range(n_tchunk):
-        Pi_t = get_response_t(kmf, gw.nocc, C_mo_lo, tlist[i], Lpq, ef)
-        for w in range(nw):
-            Pi[:,:,w] += CT_t_to_w(Pi_t, tlist[i], wtslist[i], freqs[w])
+    # compute time-domain density response kernel and transform to freq domain
+    # factor -1.0 comes from sign of the particle Green's function
+    cput0 = (time.process_time(), time.perf_counter())
+    mo_occ_vir = []
+    for s in range(2):
+        # TODO: exact treatment of metal
+        mo_occ_vir.append(
+            get_occ_vir_lo(mo_energy[s], mo_lo[s], mo_occ[s] > 0.5, mo_occ[s] < 0.5, ef, nkpts)
+        )
+    mo_list = [(mo_energy[s] - ef, mo_lo[s]) for s in range(2)]
+    if gw.outcore:
+        sigma = get_sigma_outcore(
+            gw, orbs, Lpq, quad_freqs, quad_wts, quad_time, quad_wts_t, omega,
+            mo_occ_vir, mo_list, nkpts, -1.0
+        )
+        return sigma, omega
 
-    print('### computing self-energy in imag freq domain ###')
-    sigma = np.zeros((2,norbs,norbs,nw_sigma),dtype=np.complex128)
-    if small_mem:
-        for w in range(nw):
-            Pi_inv = np.linalg.inv(np.eye(naux)-Pi[:,:,w])-np.eye(naux)
-            Qnu = einsum('Pnu,PQ->Qnu',Lpq[:,orbs,:],Pi_inv)
-            g0_pos = get_g0_w_from_kmf(kmf, C_mo_lo, ef, omega+1j*freqs[w])
-            g0_neg = get_g0_w_from_kmf(kmf, C_mo_lo, ef, omega-1j*freqs[w])
-            for w2 in range(nw_sigma):
-                Qnv = -wts_w[w] * einsum('Qnu,suv->sQnv',Qnu,g0_pos[:,:,:,w2]+g0_neg[:,:,:,w2])/2./np.pi
-                sigma[:,:,:,w2] += einsum('sQnv,Qvl->snl',Qnv,Lpq[:,:,orbs])
-    else:
-        Qnvw = np.zeros((2,naux,norbs,nmoa,nw_sigma),dtype=np.complex128)
-        for w in range(nw):
-            Pi_inv = np.linalg.inv(np.eye(naux)-Pi[:,:,w])-np.eye(naux)
-            Qnu = einsum('Pnu,PQ->Qnu',Lpq[:,orbs,:],Pi_inv)
-            g0_pos = get_g0_w_from_kmf(kmf, C_mo_lo, ef, omega+1j*freqs[w])
-            g0_neg = get_g0_w_from_kmf(kmf, C_mo_lo, ef, omega-1j*freqs[w])
-            Qnvw[0] += -wts_w[w] * einsum('Qnu,uvw->Qnvw',Qnu,g0_pos[0]+g0_neg[0])/2./np.pi
-            Qnvw[1] += -wts_w[w] * einsum('Qnu,uvw->Qnvw',Qnu,g0_pos[1]+g0_neg[1])/2./np.pi
-        sigma[0] = einsum('Qnvw,Qvl->nlw',Qnvw[0],Lpq[:,:,orbs])
-        sigma[1] = einsum('Qnvw,Qvl->nlw',Qnvw[1],Lpq[:,:,orbs])
+    Pi = get_rho_response(gw, quad_freqs, quad_time, quad_wts_t, Lpq, mo_occ_vir, -1.0)
+    cput1 = logger.timer(gw, 'polarization', *cput0)
+
+    # compute self-energy in freq domain
+    sigma = get_sigma_lo(gw, orbs, Lpq, Pi, quad_freqs, quad_wts, omega, mo_list, nkpts)
+    logger.timer(gw, 'self-energy', *cput1)
 
     return sigma, omega
 
-def get_response_t(kmf, nocc, C_mo_lo, time, Lpq, mu):
-    """
-    Compute polarization in time domain
-    """
-    nt = len(time)
-    naux = Lpq.shape[0]
-    PQ = np.zeros((naux,naux,nt))
-    for t in range(nt):
-        g0_pos = get_g0_t_from_kmf(kmf, nocc, C_mo_lo, mu, time[t])
-        g0_neg = get_g0_t_from_kmf(kmf, nocc, C_mo_lo, mu, -time[t])
-        Pkj_a = einsum('Pij,ki->Pkj',Lpq,g0_pos[0]).reshape(naux,-1)
-        Pkj_b = einsum('Pij,ki->Pkj',Lpq,g0_pos[1]).reshape(naux,-1)
-        Qkj_a = einsum('Qkl,lj->Qkj',Lpq,g0_neg[0]).reshape(naux,-1)
-        Qkj_b = einsum('Qkl,lj->Qkj',Lpq,g0_neg[1]).reshape(naux,-1)
-        PQ[:,:,t] = np.dot(Pkj_a,Qkj_a.transpose()) + np.dot(Pkj_b,Qkj_b.transpose())
-    return PQ
-
-def get_g0_t_from_kmf(kmf, nocc, C_mo_lo, mu, time):
-    """
-    Get impurity imaginary-time mean-field Green's function in IAO basis
-    """
-    nocca, noccb = nocc
-    mo_energy = np.asarray(kmf.mo_energy)
-    nlo = C_mo_lo.shape[-1]
-    spin, nkpts, nmo = mo_energy.shape
-    g0 = np.zeros((spin,nkpts,nmo,nmo))
-    for s in range(spin):
-        noccs = nocc[s]
-        if time < 0.:
-            for k in range(nkpts):
-                g0[s,k,:noccs,:noccs] = np.diag(np.exp(-(mo_energy[s][k,:noccs]-mu)*time))
-        else:
-            for k in range(nkpts):
-                g0[s,k,noccs:,noccs:] = -np.diag(np.exp(-(mo_energy[s][k,noccs:]-mu)*time))
-
-    g0_lo = np.zeros((spin,nkpts,nlo,nlo),dtype=np.complex128)
-    for s in range(spin):
-        for k in range(nkpts):
-            g0_lo[s,k,:,:] = reduce(numpy.dot, (C_mo_lo[s,k].T.conj(), g0[s,k,:,:], C_mo_lo[s,k]))
-
-    g0_imp = g0_lo.sum(axis=1)/nkpts
-
-    return g0_imp.real
-
-def get_g0_w_from_kmf(kmf, C_mo_lo, mu, freqs):
-    """
-    Get impurity imaginary-freq mean-field Green's function in IAO basis
-    """
-    mo_energy = np.asarray(kmf.mo_energy)
-    spin, nkpts, nmo = mo_energy.shape
-    nlo = C_mo_lo.shape[-1]
-    nw = len(freqs)
-    g0 = np.zeros((spin,nkpts,nmo,nmo,nw),np.complex128)
-    for s in range(spin):
-        for iw in range(nw):
-            for k in range(nkpts):
-                g0[s,k,:,:,iw] = np.diag(1./(freqs[iw]+mu-mo_energy[s,k]))
-
-    g0_lo = np.zeros((spin,nkpts,nlo,nlo,nw),np.complex128)
-    for s in range(spin):
-        for iw in range(nw):
-            for k in range(nkpts):
-                g0_lo[s,k,:,:,iw] = reduce(numpy.dot, (C_mo_lo[s,k].T.conj(), g0[s,k,:,:,iw], C_mo_lo[s,k]))
-
-    g0_imp = g0_lo.sum(axis=1)/nkpts
-
-    return g0_imp
-
 
 class UGWGF(UGWAC):
+    """Spin-unrestricted GW double counting self-energy in LO basis.
 
-    eta = getattr(__config__, 'ugw_dc_UGWGF_eta', 5e-3)
-    # Analytic continuation: pade or twopole
-    ac = getattr(__config__, 'ugw_dc_UGWGF_ac', 'pade')
+    frozen (count or [alpha, beta] lists of MO indexes) is applied to kmf MOs at every k-point; LOs are never frozen.
+    """
 
     def __init__(self, mf, frozen=0):
-        UGWAC.__init__(self, mf, frozen=0)
-        #TODO: implement frozen orbs
-        if frozen > 0:
-            raise NotImplementedError
-        self.frozen = frozen
-        self.ef = None
+        UGWAC.__init__(self, mf, frozen=frozen)
 
-        keys = set(('eta','ac'))
-        self._keys = set(self.__dict__.keys()).union(keys)
+        # options
+        self.nt = 2000  # number of imaginary time points for integration
+        self.tchunk = 100  # number of imaginary time points in one chunk
+        self.ac_pade_step_ratio = 2.5 / 3.0  # final/initial step size for Pade approximation
+        self.writefile = 1  # write file level
+
+        # results
+        self.coeff = None  # analytical continuation coefficient
+        self.omega_fit = None  # analytical continuation frequency
+
+        return
 
     def dump_flags(self):
         log = logger.Logger(self.stdout, self.verbose)
@@ -275,46 +226,75 @@ class UGWGF(UGWAC):
         nmoa, nmob = self.nmo
         nvira = nmoa - nocca
         nvirb = nmob - noccb
-        log.info('GW (nocca, noccb) = (%d, %d), (nvira, nvirb) = (%d, %d)',
-                 nocca, noccb, nvira, nvirb)
-        if self.frozen > 0:
-            log.info('frozen orbitals = %s', str(self.frozen))
-        logger.info(self, 'analytic continuation method = %s', self.ac)
-        return self
+        log.info('GW (nocca, noccb) = (%d, %d), (nvira, nvirb) = (%d, %d)', nocca, noccb, nvira, nvirb)
+        log.info('frozen MO bands at each k-point = %s', self.frozen)
+        log.info('outcore for self-energy = %s', self.outcore)
+        if self.outcore:
+            log.info('outcore segment size = %d', self.segsize)
+        log.info('broadening parameter = %.3e', self.eta)
+        log.info('number of frequency grids = %d', self.nw)
+        log.info('number of time grids = %d', self.nt)
+        log.info('analytic continuation method = %s', self.ac)
+        log.info('imaginary frequency cutoff = %.1f', self.ac_iw_cutoff)
+        if self.ac == 'pade':
+            log.info('Pade points = %d', self.ac_pade_npts)
+            log.info('Pade step ratio = %.3f', self.ac_pade_step_ratio)
+        log.info('')
+        return
 
     get_nocc = get_nocc
     get_nmo = get_nmo
     get_frozen_mask = get_frozen_mask
 
-    def kernel(self, omega, Lpq=None, kmf=None, C_mo_lo=None, orbs=None, nw=100, nt=2000, small_mem=False):
-        """
-        Args:
-            omega : 1D array (nomega), real freq
-            kmf : PBC mean-field class
-            Lpq : 4D array (2, naux, nlo, nlo), 3-index ERI
-            C_mo_lo: 4D array (spin, nkpts, nmo, nlo), transformation matrix MO -> LO
-            orbs: list, orbital indices
-            nw: interger, grid number
+    def kernel(
+        self, omega, Lpq=None, kmf=None, C_mo_lo=None, orbs=None, nw=None, nt=None, small_mem=None, writefile=None
+    ):
+        """Compute GW double counting self-energy on real axis.
 
-        Returns:
-            self.sigma : 4D array (2, nlo, nlo, nomega), GW self-energy (double counting)
+        Parameters
+        ----------
+        omega : double 1d array
+            real frequency grids
+        Lpq : double 3d array or h5py.Dataset
+            three-center density-fitting matrix in LO space, (naux, nlo, nlo)
+        kmf : pyscf mean-field object
+            k-space mean-field object
+        C_mo_lo : double or complex 4d array
+            coefficient from MO to LO, (spin, nkpts, nmo, nlo)
+        orbs : list, optional
+            list of orbital indexes, by default None
+        nw : int, optional
+            number of imaginary frequency points, by default None (use self.nw)
+        nt : int, optional
+            number of imaginary time points, by default None (use self.nt)
+        small_mem : bool, optional
+            compatibility option, not used; set self.outcore=True for the low-memory routine
+        writefile : int, optional
+            write file level, by default None (use self.writefile)
+
+        Returns
+        -------
+        sigma : complex 4d array
+            GW double counting self-energy on real axis, (2, nlo, nlo, nomega)
         """
+        if nw is not None:
+            self.nw = nw
+        if nt is not None:
+            self.nt = nt
+        if writefile is not None:
+            self.writefile = writefile
+
         cput0 = (time.process_time(), time.perf_counter())
         self.dump_flags()
 
-        naux, nao, nao = Lpq.shape
-        mem_incore = (3*nao**2*naux*nw + naux**2*100) * 16 / 1e6
+        naux, nlo, _ = Lpq.shape
+        nseg_orbs = min(self.segsize, nlo) if self.outcore else nlo
+        mem_incore = ((self.nw + min(self.tchunk, self.nt)) * naux**2 + 5 * nseg_orbs * nlo * naux) * 8 / 1e6
         mem_now = lib.current_memory()[0]
-        if (mem_incore + mem_now > 0.95 * self.max_memory):
-            mem_incore_small = (2*nao**2*naux + naux**2*100) * 16 / 1e6
-            if (mem_incore_small + mem_now < 0.95 * self.max_memory):
-                small_mem = True
-            else:
-                logger.warn(self, 'Memory may not be enough, even with the small memory option!')
-                raise NotImplementedError
+        if mem_incore + mem_now > 0.95 * self.max_memory:
+            logger.warn(self, 'Memory may not be enough!')
 
-        self.sigma = kernel(self, omega, Lpq=Lpq, kmf=kmf,
-                   C_mo_lo=C_mo_lo, orbs=orbs, nw=nw, nt=nt, verbose=self.verbose, small_mem=small_mem)
+        self.sigma = kernel(self, omega, Lpq=Lpq, kmf=kmf, C_mo_lo=C_mo_lo, orbs=orbs)
 
         logger.timer(self, 'UGWGF', *cput0)
         return self.sigma

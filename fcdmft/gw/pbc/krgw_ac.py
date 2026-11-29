@@ -24,18 +24,17 @@ from pyscf.ao2mo.incore import _conc_mos
 from pyscf.lib import einsum, logger, temporary_env
 from pyscf.pbc import df, dft, scf
 from pyscf.pbc.mp.kmp2 import get_frozen_mask
-from pyscf.pbc.mpitools.mpi_helper import safeAllreduceInPlace
 
+from fcdmft.dmft._mpi import allreduce_inplace, comm
 from fcdmft.ac.grids import _get_scaled_legendre_roots
+from fcdmft.utils import pdep_pbc
 from fcdmft.ac.two_pole import TwoPoleAC
 from fcdmft.ac.pade import PadeAC
 from fcdmft.utils.arraymath import mkslice
 from fcdmft.utils import arraymath
 
-from mpi4py import MPI
-rank = MPI.COMM_WORLD.Get_rank()
-size = MPI.COMM_WORLD.Get_size()
-comm = MPI.COMM_WORLD
+rank = comm.rank
+size = comm.size
 
 
 def kernel(gw):
@@ -543,6 +542,7 @@ def get_sigma(
         stop = min(nkpts, start + segsize)
 
     cderiarr = gw.with_df.cderi_array()
+    pdep_eigvals = []
     for kL in range(start, stop):
         # Lij: (ki, L, i, j) for looping every kL
         Lij = []
@@ -573,6 +573,10 @@ def get_sigma(
                     Lij_out = _ao2mo.r_e2(Lpq, moij, ijslice, tao=[], ao_loc=None, out=Lij_out)
                     Lij.append(Lij_out.reshape(-1, nmo, nmo))
         Lij = np.ascontiguousarray(Lij)
+        if gw.pdep:
+            # PDEP: project Lij of this q in place to the static-response eigenvectors, naux -> R
+            Lij, eigvals = pdep_pbc.reduce_lij(gw, Lij, mo_energy, mo_occ, kidx, kL)
+            pdep_eigvals.append((kL, eigvals))
         naux = Lij.shape[1]
 
         if hasattr(gw._scf, 'sigma') is False:
@@ -586,7 +590,7 @@ def get_sigma(
             Wmn = np.zeros(shape=[nmo, norbs], dtype=np.complex128)
         else:
             Wmn = np.zeros(shape=[nmo, norbs, norbs], dtype=np.complex128)
-            Lij_kmQn = np.ascontiguousarray(Lij.transpose(0, 2, 1, 3))
+            l_slice_mQn = np.zeros(shape=[nmo, naux, norbs], dtype=np.complex128)
 
         for w in range(nw):
             if hasattr(gw._scf, 'sigma'):
@@ -634,11 +638,11 @@ def get_sigma(
                 if len(orbs) == nmo:
                     l_slice = np.ascontiguousarray(Lij[km].reshape(naux, -1))
                     if fullsigma:
-                        l_slice_mQn = np.ascontiguousarray(Lij_kmQn[km])
+                        l_slice_mQn[:] = Lij[km].transpose(1, 0, 2)
                 else:
                     l_slice = np.ascontiguousarray(Lij[km, :, :, mkslice(orbs)].reshape(naux, -1))
                     if fullsigma:
-                        l_slice_mQn = np.ascontiguousarray(Lij_kmQn[km, :, :, mkslice(orbs)])
+                        l_slice_mQn[:] = Lij[km, :, :, mkslice(orbs)].transpose(1, 0, 2)
 
                 # Qmn = einsum('Pmn,PQ->Qmn', Lij[km][:, :, orbs].conj(), Pi_inv)
                 scipy.linalg.blas.zgemm(alpha=1.0, a=Pi_inv.T, b=l_slice.T, c=mnQ.T, overwrite_c=1, trans_b=2)
@@ -695,7 +699,17 @@ def get_sigma(
                         tmp = -einsum('n,nw->nw', Del_P0, g0[kn][orbs]) / np.pi
                         sigma[k, np.arange(norbs), np.arange(norbs), :] += tmp
 
-    safeAllreduceInPlace(comm, sigma)
+        del Lij, mnQ, Wmn, Pi, Pi_inv, l_slice
+        if hasattr(gw._scf, 'sigma') is False:
+            del Lia
+        if fullsigma is False:
+            del Qmn
+        else:
+            del l_slice_mQn
+
+    allreduce_inplace(comm, sigma)
+    if gw.pdep:
+        gw.pdep_eigvals = pdep_pbc.gather_eigvals(pdep_eigvals, nkpts, comm)
 
     if gw.rdm:
         gw.sigmaI = sigma
@@ -790,6 +804,7 @@ def get_sigma_outcore(
 
     cput0 = (time.process_time(), time.perf_counter())
     cderiarr = gw.with_df.cderi_array()
+    pdep_eigvals = []
     for kL in range(start, stop):
         cput3 = (time.process_time(), time.perf_counter())
         # kidx: save kj that conserves with kL and ki (-ki+kj+kL=G)
@@ -810,6 +825,12 @@ def get_sigma_outcore(
         Lpq_ao = cderiarr.load(kpts[0], kpts[kidx[0]])
         assert len(Lpq_ao.shape) == 2
         naux = Lpq_ao.shape[0]
+        projector = None
+        if gw.pdep:
+            # PDEP: basis of this q; the AO integrals below are projected to it, naux -> R
+            projector, eigvals = pdep_pbc.get_basis_outcore(gw, kidx, mo_energy, mo_occ, mo_coeff, cderiarr, kL)
+            pdep_eigvals.append((kL, eigvals))
+            naux = projector.shape[0]
 
         Pi = np.zeros(shape=[nw, naux, naux], dtype=np.complex128)
         cput1 = (time.process_time(), time.perf_counter())
@@ -822,6 +843,8 @@ def get_sigma_outcore(
             else:
                 Lpq_ao = Lpq_ao.reshape(-1, nao**2)
             Lpq_ao = Lpq_ao.astype(np.complex128)
+            if projector is not None:
+                Lpq_ao = lib.dot(projector, Lpq_ao)
 
             moij, ijslice = _conc_mos(mo_coeff[i], mo_coeff[a])[2:]
             Lpq = None
@@ -917,6 +940,8 @@ def get_sigma_outcore(
             else:
                 Lpq_ao = Lpq_ao.reshape(-1,nao**2)
             Lpq_ao = Lpq_ao.astype(np.complex128)
+            if projector is not None:
+                Lpq_ao = lib.dot(projector, Lpq_ao)
 
             Lpq = None
             moij, ijslice = _conc_mos(mo_coeff[km], mo_coeff[kn])[2:]
@@ -983,7 +1008,9 @@ def get_sigma_outcore(
         if fullsigma is False:
             del Qmn
         logger.timer(gw, 'GW correlation self-energy for kL: %s / %s on rank@%d' % (kL + 1, nkpts, rank), *cput3)
-    safeAllreduceInPlace(comm, sigma)
+    allreduce_inplace(comm, sigma)
+    if gw.pdep:
+        gw.pdep_eigvals = pdep_pbc.gather_eigvals(pdep_eigvals, nkpts, comm)
 
     if gw.rdm:
         gw.sigmaI = sigma
@@ -1104,7 +1131,7 @@ def get_sigma_exchange(gw, mo_coeff_full=None, mo_occ_full=None):
                     overwrite_c=True,
                 )
 
-    safeAllreduceInPlace(comm, vk)
+    allreduce_inplace(comm, vk)
 
     if nmo != nmo_full:
         frozen_mask = get_frozen_mask(gw)
@@ -1423,6 +1450,10 @@ class KRGWAC(lib.StreamObject):
         self.fc = True  # finite-size correction to self-energy
         self.fc_grid = False  # grids for finite-size correction to self-energy
         self.outcore = False  # low-memory routine to calculate self-energy
+        self.pdep = False  # use projective dielectric eigenpotentials (PDEP) to reduce naux at each q
+        self.pdep_nvec = None  # fixed PDEP rank at each q; overrides the threshold
+        self.pdep_eig_threshold = 1e-3  # relative PDEP eigenvalue threshold at each q
+        self.pdep_eig_tol = 1.0e-7  # negative-eigenvalue tolerance for the PDEP basis
         self.eta = 5.0e-3  # broadening parameter
         self.nw = 100  # number of grids for integration
         self.ac = 'pade'  # analytical continuation method
@@ -1462,6 +1493,7 @@ class KRGWAC(lib.StreamObject):
         self.ac_coeff = None  # Pade fitting coefficient, old interface, to be deprecated
         self.omega_fit = None  # AC fitting frequency, old interface, to be deprecated
         self.sigmaI = None  # self-energy in the imaginary axis
+        self.pdep_eigvals = None  # PDEP eigenvalues at each q
 
         return
 
@@ -1484,6 +1516,13 @@ class KRGWAC(lib.StreamObject):
         log.info('GW density matrix = %s', self.rdm)
         log.info('density-fitting for exchange = %s', self.vhf_df)
         log.info('outcore for self-energy= %s', self.outcore)
+        log.info('use PDEP = %s', self.pdep)
+        if self.pdep:
+            if self.pdep_nvec is not None:
+                log.info('PDEP basis size at each q = %s', self.pdep_nvec)
+            else:
+                log.info('PDEP threshold = %s', self.pdep_eig_threshold)
+            log.info('PDEP eigenvalue tolerance = %.1e', self.pdep_eig_tol)
         log.info('finite size corrections = %s', self.fc)
         if self.fc_grid is not None:
             log.info('grids for finite size corrections = %s', self.fc_grid)
@@ -1555,12 +1594,13 @@ class KRGWAC(lib.StreamObject):
         nmo = self.nmo
         naux = self.with_df.get_naoaux()
         nkpts = self.nkpts
-        mem_incore = (2 * nkpts * nmo**2 * naux) * 16 / 1e6
-        mem_now = lib.current_memory()[0]
-        if mem_incore + mem_now > 0.99 * self.max_memory:
-            if rank == 0:
-                logger.warn(self, 'Memory may not be enough!')
-            raise NotImplementedError
+        if self.outcore is False:
+            mem_incore = (2 * nkpts * nmo**2 * naux) * 16 / 1e6
+            mem_now = lib.current_memory()[0]
+            if mem_incore + mem_now > 0.99 * self.max_memory:
+                if rank == 0:
+                    logger.warn(self, 'Memory may not be enough for incore, try outcore=True!')
+                raise NotImplementedError
 
         cput0 = (time.process_time(), time.perf_counter())
         if rank == 0:

@@ -18,6 +18,7 @@ from pyscf.pbc import df, dft, scf, tools
 from pyscf.pbc.cc.kccsd_uhf import get_nocc, get_nmo, get_frozen_mask
 
 from fcdmft.gw.minimax.minimax_rpa import get_frequency_minimax_grid
+from fcdmft.gw.minimax.minimax_aux import get_frequency_aux_minimax_grid
 from fcdmft.ac.grids import _get_scaled_legendre_roots
 from fcdmft.gw.pbc.kugw_ac import get_rho_response, get_rho_response_metal, get_rho_response_head, \
     get_rho_response_wing, get_qij
@@ -82,18 +83,14 @@ def kernel(rpa, mo_energy, mo_coeff, nw=None, with_e_hf=None):
 
     is_metal = hasattr(rpa._scf, 'sigma')
 
-    # Turn off FC for metals and outcore
+    # Turn off FC for metals
     if is_metal and rpa.fc:
         if rank == 0:
             logger.warn(rpa, 'FC not available for metals - setting rpa.fc to False')
         rpa.fc = False
-    if rpa.fc and rpa.outcore:
-        if rank == 0:
-            logger.warn(rpa, 'FC not available for outcore - setting rpa.fc to False')
-        rpa.fc = False
 
     # Grids for integration on imaginary axis
-    freqs, wts = rpa.get_grids(nw=nw, mo_energy=mo_energy)
+    freqs, wts = rpa.get_grids(nw=nw, mo_energy=mo_energy, mo_coeff=mo_coeff)
 
     # Compute RPA correlation energy
     if rpa.outcore:
@@ -112,6 +109,37 @@ def kernel(rpa, mo_energy, mo_coeff, nw=None, with_e_hf=None):
         logger.debug(rpa, '  EXX energy = %s, RPA corr energy = %s', e_hf, e_corr)
 
     return e_tot, e_hf, e_corr
+
+
+def rho_wing_accum_inner(Pi_P0, eia, omega, Lov, qov, alpha=0.0):
+    """Accumulate the finite-size-correction wing response for one OV slice.
+
+    Parameters
+    ----------
+    Pi_P0 : complex 1d array
+        finite-size correction to density-density response function, will be overwritten
+    eia : double 2d array
+        occupied-virtual orbital energy difference
+    omega : double
+        frequency
+    Lov : complex 3d array
+        occupied-virtual block of three-center density-fitting matrix in MO
+    qov : complex 3d array
+        virtual-occupied correction
+    alpha : float, optional
+        prefactor, by default 0.0
+    """
+    naux, nocc, nvir = Lov.shape
+    try:
+        import numexpr as ne
+
+        eia_q = ne.evaluate('eia * conj(qov) / (omega**2 + eia**2)')
+    except ImportError:
+        eia_q = eia * qov.conj() / (omega**2 + eia**2)
+
+    Pi_P0 += alpha * np.matmul(Lov.reshape(naux, nocc * nvir), eia_q.reshape(nocc * nvir))
+
+    return
 
 
 def get_rpa_ecorr(rpa, freqs, wts):
@@ -311,6 +339,7 @@ def get_rpa_ecorr_outcore(rpa, freqs, wts):
 
     for kL in range(start, stop):
         Pi = None
+        Pi_P0 = None
         kidx = np.zeros((nkpts), dtype=np.int64)
         kidx_r = np.zeros((nkpts), dtype=np.int64)
         for s in range(2):
@@ -345,12 +374,38 @@ def get_rpa_ecorr_outcore(rpa, freqs, wts):
                     Lij_slice = Lij_slice.reshape(naux, norb_this_iter, rpa.nmo[s] - rpa.nocc[s])
                     if Pi is None:
                         Pi = np.zeros((nw, naux, naux), dtype=np.complex128)
+                        if kL == 0 and rpa.fc:
+                            Pi_P0 = np.zeros((nq_pts, nw, naux), dtype=np.complex128)
                     eia = mo_energy[s, i][orb_start:orb_end, None] - mo_energy[s, j][None, rpa.nocc[s] :]
                     for w in range(nw):
                         rho_accum_inner(Pi[w], eia, freqs[w], Lij_slice, alpha=2.0 / nkpts)
+                        if kL == 0 and rpa.fc:
+                            for iq in range(nq_pts):
+                                rho_wing_accum_inner(
+                                    Pi_P0[iq, w],
+                                    eia,
+                                    freqs[w],
+                                    Lij_slice,
+                                    (qij_a if s == 0 else qij_b)[iq, i, orb_start:orb_end],
+                                    alpha=2.0 / nkpts,
+                                )
 
         for w in range(nw):
-            e_corr += get_rpa_ecorr_w(Pi[w], wts[w])
+            if kL == 0 and rpa.fc:
+                for iq in range(nq_pts):
+                    Pi_00 = get_rho_response_head(freqs[w], mo_energy, (qij_a[iq], qij_b[iq]))
+                    Pi_00 = 4.0 * np.pi / np.linalg.norm(q_abs[iq]) ** 2 * Pi_00
+                    Pi_P0_iq = np.sqrt(4.0 * np.pi) / np.linalg.norm(q_abs[iq]) * Pi_P0[iq, w]
+
+                    Pi_fc = np.zeros((naux + 1, naux + 1), dtype=Pi.dtype)
+                    Pi_fc[0, 0] = Pi_00
+                    Pi_fc[0, 1:] = Pi_P0_iq.conj()
+                    Pi_fc[1:, 0] = Pi_P0_iq
+                    Pi_fc[1:, 1:] = Pi[w]
+
+                    e_corr += get_rpa_ecorr_w(Pi_fc, wts[w] / nq_pts)
+            else:
+                e_corr += get_rpa_ecorr_w(Pi[w], wts[w])
 
     e_corr = e_corr.real
     e_corr = comm.allreduce(e_corr, op=MPI.SUM)
@@ -498,7 +553,6 @@ def get_rpa_exx(rpa, acfd=False, correction_only=False):
     ex : double
         exchange energy
     """
-    mo_energy = np.asarray(rpa._scf.mo_energy)
     mo_coeff = np.asarray(rpa._scf.mo_coeff)
     mo_occ = np.asarray(rpa._scf.mo_occ)
 
@@ -566,15 +620,7 @@ def get_rpa_exx(rpa, acfd=False, correction_only=False):
                             mo_occ_ij = np.minimum(mo_occ[s][km][:nocc_i, None], mo_occ[s][kn][None, :nocc_j])
                             mo_occ_ij -= mo_occ[s][km][:nocc_i, None] * mo_occ[s][kn][None, :nocc_j]
                         else:
-                            # The following line is equivalent to the frequency integration in equation 12 in
-                            # doi.org/10.1103/PhysRevB.81.115126
-                            # TODO: add a detailed note
-                            eij = mo_energy[s][km][:nocc_i, None] - mo_energy[s][kn][None, :nocc_j]
-                            integrand = np.zeros((nocc_i, nocc_j), dtype=np.complex128)
-                            integrand[eij > 1e-6] = 1
-                            integrand[eij < -1e-6] = -1
-                            mo_occ_ij = 1.0 - integrand
-                            mo_occ_ij = mo_occ_ij * mo_occ[s][km][:nocc_i, None]
+                            mo_occ_ij = np.minimum(mo_occ[s][km][:nocc_i, None], mo_occ[s][kn][None, :nocc_j])
                     else:
                         mo_occ_ij = mo_occ[s][km][:nocc_i, None] * mo_occ[s][kn][None, :nocc_j]
                     Lij_occ = Lij * mo_occ_ij[None]
@@ -594,7 +640,8 @@ def get_rpa_exx(rpa, acfd=False, correction_only=False):
         madelung = tools.pbc.madelung(rpa._scf.cell, kpts)
         for s in range(nspin):
             exxdiv_shift = 0.5 * madelung * np.sum(mo_occ[s]**2) / (nkpts)
-            ex -= exxdiv_shift
+            if correction_only is False:
+                ex -= exxdiv_shift
             if acfd is True:
                 for k in range(nkpts):
                     idx_occ, idx_frac, _ = get_idx_metal(mo_occ[s][k])
@@ -621,6 +668,8 @@ class KURPA(KRPA):
         if self.frozen is not None and self.frozen > 0:
             log.info('frozen orbitals %s', str(self.frozen))
         log.info('grid type = %s', self.grids_alg)
+        if self.grids_alg == 'aux_minimax':
+            log.info('auxiliary minimax beta_aux = %g Ha^-1', self.beta_aux)
         log.info('outcore mode = %s', self.outcore)
         if self.outcore is True:
             log.info('outcore segment size = %d', self.segsize)
@@ -698,7 +747,7 @@ class KURPA(KRPA):
             logger.timer(self, 'RPA', *cput0)
         return self.e_tot, self.e_hf, self.e_corr
 
-    def get_grids(self, alg=None, nw=None, mo_energy=None):
+    def get_grids(self, alg=None, nw=None, mo_energy=None, mo_coeff=None, mo_occ=None):
         """Generate grids for integration.
 
         Parameters
@@ -709,6 +758,16 @@ class KURPA(KRPA):
             number of grids, by default None
         mo_energy : double 3d array, optional
             orbital energy, used for minimax grids, by default None
+        mo_coeff : complex 4d array, optional
+            orbital coefficients, used by aux_minimax to exclude exact padding
+        mo_occ : double 3d array, optional
+            orbital occupations, used by aux_minimax to validate padding
+
+        Notes
+        -----
+        aux_minimax uses self.beta_aux (default 24000 Ha^-1), independently of SCF smearing.
+        Convergence tests for both nw and beta_aux for metallic systems are needed.
+        As in the KURPA kernel, frozen orbitals are not supported.
 
         Returns
         -------
@@ -735,6 +794,15 @@ class KURPA(KRPA):
                     E_min = min(E_min, mo_energy[s, k, self.nocc[s]] - mo_energy[s, k, self.nocc[s] - 1])
             E_range = E_max / E_min
             freqs, wts = get_frequency_minimax_grid(nw, E_range)
+        elif alg == 'aux_minimax':
+            nw = 30 if nw is None else nw
+            if self.frozen not in (None, 0):
+                raise NotImplementedError('Frozen orbitals are not supported by KURPA')
+            if mo_coeff is None:
+                mo_coeff = self._scf.mo_coeff
+            if mo_occ is None:
+                mo_occ = self._scf.mo_occ
+            freqs, wts = get_frequency_aux_minimax_grid(nw, mo_energy, mo_coeff, mo_occ, beta_aux=self.beta_aux)
         else:
             raise NotImplementedError('Grids algorithm not implemented!')
 
@@ -872,9 +940,21 @@ if __name__ == '__main__':
     rpa_test = KURPA(kmf_test)
     rpa_test.fc = True
     rpa_test.kernel()
+    fc_e_corr = rpa_test.e_corr
+    fc_e_tot = rpa_test.e_tot
     if rank == 0:
         print(rpa_test.e_tot, rpa_test.e_corr)
     assert abs(rpa_test.e_corr - -0.04295466718074476) < 1e-6
+
+    rpa_test = KURPA(kmf_test)
+    rpa_test.fc = True
+    rpa_test.outcore = True
+    rpa_test.segsize = 3
+    rpa_test.kernel()
+    if rank == 0:
+        print(rpa_test.e_tot, rpa_test.e_corr)
+    assert abs(rpa_test.e_corr - fc_e_corr) < 1e-6
+    assert abs(rpa_test.e_tot - fc_e_tot) < 1e-6
 
     # Test on Na (metallic)
     cell_test = gto.Cell()
@@ -922,16 +1002,25 @@ if __name__ == '__main__':
         kmf_test.chkfile = chkfname_test
         kmf_test.kernel()
 
+    # URPA with HF exchange energy
     rpa_test = KURPA(kmf_test)
     rpa_test.kernel()
     assert abs(rpa_test.e_corr - -0.04031792880477294) < 1e-6
     assert abs(rpa_test.e_tot - -47.60693294927457) < 1e-6
 
+    # URPA with HF exchange energy, low-memory mode
     rpa_test = KURPA(kmf_test)
     rpa_test.outcore = True
     rpa_test.segsize = 3
     rpa_test.kernel()
     assert abs(rpa_test.e_corr - -0.04031792880477294) < 1e-6
     assert abs(rpa_test.e_tot - -47.60693294927457) < 1e-6
+
+    # URPA with ACFD exchange energy
+    rpa_test = KURPA(kmf_test)
+    rpa_test.acfd_exx = True
+    rpa_test.kernel()
+    assert abs(rpa_test.e_corr - -0.04031792880477294) < 1e-6
+    assert abs(rpa_test.e_tot - -47.66025011587899) < 1e-6
 
     print('passed tests!')

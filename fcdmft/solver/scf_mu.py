@@ -94,13 +94,15 @@ class UHF(scf.uhf.UHF):
             logger.debug(self, 'multiplicity <S^2> = %.8g  2S+1 = %.8g', ss, s)
         return mo_occ
 
-    def get_jk(self, mol=None, dm=None, hermi=1, with_j=True, with_k=True):
+    def get_jk(self, mol=None, dm=None, hermi=1, with_j=True, with_k=True, omega=None):
         '''Coulomb (J) and exchange (K)
 
         Args:
             dm : a list of 2D arrays or a list of 3D arrays
                 (alpha_dm, beta_dm) or (alpha_dms, beta_dms)
         '''
+        if omega is not None:
+            raise NotImplementedError
         if mol is None: mol = self.mol
         if dm is None: dm = self.make_rdm1()
         if self._eri is not None or mol.incore_anyway or self._is_mem_enough():
@@ -114,6 +116,17 @@ class UHF(scf.uhf.UHF):
             log.error("Direct SCF not implemented")
             vj, vk = hf.SCF.get_jk(self, mol, dm, hermi, with_j, with_k)
         return vj, vk
+
+    def get_veff(self, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
+        '''HF potential per spin. get_jk returns the Coulomb blocks [[J_aa, J_bb], [J_ab, J_ba]],
+        so the potential on spin a is J_aa + J_ab - K_aa (and likewise for b).'''
+        if mol is None: mol = self.mol
+        if dm is None: dm = self.make_rdm1()
+        if isinstance(dm, numpy.ndarray) and dm.ndim == 2:
+            dm = numpy.repeat(dm[None]*.5, 2, axis=0)
+        vj, vk = self.get_jk(mol, dm, hermi)
+        vj = vj[0] + vj[1]
+        return vj - vk
 
     def energy_elec(self, dm=None, h1e=None, vhf=None):
         if dm is None: dm = self.make_rdm1()
@@ -145,13 +158,15 @@ class UHFNOMU(scf.uhf.UHF):
         self.h1e = None
         self.ovlp = None
 
-    def get_jk(self, mol=None, dm=None, hermi=1, with_j=True, with_k=True):
+    def get_jk(self, mol=None, dm=None, hermi=1, with_j=True, with_k=True, omega=None):
         '''Coulomb (J) and exchange (K)
 
         Args:
             dm : a list of 2D arrays or a list of 3D arrays
                 (alpha_dm, beta_dm) or (alpha_dms, beta_dms)
         '''
+        if omega is not None:
+            raise NotImplementedError
         if mol is None: mol = self.mol
         if dm is None: dm = self.make_rdm1()
         if self._eri is not None or mol.incore_anyway or self._is_mem_enough():
@@ -165,6 +180,17 @@ class UHFNOMU(scf.uhf.UHF):
             log.error("Direct SCF not implemented")
             vj, vk = hf.SCF.get_jk(self, mol, dm, hermi, with_j, with_k)
         return vj, vk
+
+    def get_veff(self, mol=None, dm=None, dm_last=None, vhf_last=None, hermi=1):
+        '''HF potential per spin. get_jk returns the Coulomb blocks [[J_aa, J_bb], [J_ab, J_ba]],
+        so the potential on spin a is J_aa + J_ab - K_aa (and likewise for b).'''
+        if mol is None: mol = self.mol
+        if dm is None: dm = self.make_rdm1()
+        if isinstance(dm, numpy.ndarray) and dm.ndim == 2:
+            dm = numpy.repeat(dm[None]*.5, 2, axis=0)
+        vj, vk = self.get_jk(mol, dm, hermi)
+        vj = vj[0] + vj[1]
+        return vj - vk
 
     def energy_elec(self, dm=None, h1e=None, vhf=None):
         if dm is None: dm = self.make_rdm1()

@@ -3,8 +3,7 @@ from pyscf.pbc import df, gto, dft, scf
 from pyscf.pbc.lib import chkfile
 import os
 import matplotlib.pyplot as plt
-from ase.lattice import bulk
-from ase.dft.kpoints import sc_special_points as special_points, get_bandpath
+from ase.dft.kpoints import bandpath, sc_special_points
 from fcdmft.utils import interpolate
 
 '''
@@ -51,16 +50,19 @@ else:
     kmf.kernel()
 
 # GW@LDA
-from fcdmft.gw.pbc import krgw_gf
-gw = krgw_gf.KRGWGF(kmf)
+from fcdmft.gw.pbc import krgw_ac
+gw = krgw_ac.KRGWAC(kmf)
 gw.eta = 1e-2
 gw.fullsigma = True
 gw.fc = True
 omega = np.linspace(-12./27.211386, 44./27.211386, 281)
-gf, gf0, sigma = gw.kernel(omega=omega, writefile=0)
 
-from libdmet_solid.system import lattice
-from libdmet_solid.basis_transform import make_basis
+gw.kernel()
+gf, gf0, sigma = gw.make_gf(omega=omega, eta=gw.eta)
+
+from libdmet.lo import pywannier90
+from libdmet.system import lattice
+from libdmet.basis_transform import make_basis
 # IAO+PAO orbitals
 Lat = lattice.Lattice(cell, kmesh)
 MINAO = {'C':'gth-szv'}
@@ -69,14 +71,9 @@ C_ao_lo = C_ao_iao
 nbands = C_ao_lo.shape[-1]
 
 # set up band_kpts
-points = special_points['fcc']
-G = points['G']
-X = points['X']
-W = points['W']
-K = points['K']
-L = points['L']
-band_kpts, kpath, sp_points = get_bandpath([L, G, X, W, K, G], cell.a, npoints=100)
-band_kpts = cell.get_abs_kpts(band_kpts)
+path = bandpath('LGXWKG', cell.a, npoints=100, special_points=sc_special_points['fcc'])
+band_kpts = cell.get_abs_kpts(path.kpts)
+kpath, sp_points, _ = path.get_linear_kpoint_axis()
 
 # get DFT bands at band_kpts
 gdf2 = df.GDF(cell, kpts)
@@ -137,16 +134,18 @@ C_ao_lo_L = C_ao_lo_L_ordered
 
 # Get DFT Fock at band_kpts in LO basis
 fock_band = hcore_band + veff_band
-fock_dft_band = np.zeros((len(band_kpts),nbands,nbands),dtype=np.complex)
+fock_dft_band = np.zeros((len(band_kpts),nbands,nbands),dtype=complex)
 for k in range(len(band_kpts)):
     fock_dft_band[k] = np.dot(C_ao_lo_L[k].T.conj(), fock_band[k]).dot(C_ao_lo_L[k])
 
 # Interpolate GW self-energy
-sigma_band_lo = interpolate.interpolate_selfenergy(kmf, band_kpts, sigma, C_ao_lo=C_ao_lo)
+# Only the grid geometry is needed for Wigner-Seitz interpolation in the IAO basis.
+w90 = pywannier90.W90(kmf, kmesh, C_ao_lo.shape[-1])
+sigma_band_lo = interpolate.interpolate_selfenergy(kmf, band_kpts, sigma, C_ao_lo=C_ao_lo, w90=w90)
 
 # Get GW bands at band_kpts through interpolating mo diff
 e_kn_2 = interpolate.interpolate_hf_diff(kmf, band_kpts, fock_dft_band, mo_interpolate=True,
-                                         mo_energy_hf=gw.mo_energy, C_ao_lo=C_ao_lo)[0]
+                                         mo_energy_hf=gw.mo_energy, C_ao_lo=C_ao_lo, w90=w90)[0]
 vbmax = -99
 for en in e_kn_2:
     vb_k = en[cell.nelectron//2-1]

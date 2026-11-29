@@ -123,7 +123,7 @@ class GWAC(GWAC_mol):
 
         return eri_3d
 
-    def loop_ao2mo(self, mo_coeff=None, ijslice=None):
+    def loop_ao2mo(self, mo_coeff=None, ijslice=None, with_df=None):
         """Transform density-fitting integral from AO to MO by block.
 
         Parameters
@@ -132,12 +132,17 @@ class GWAC(GWAC_mol):
             coefficient from AO to MO, by default None
         ijslice : tuple, optional
             tuples for (1st idx start, 1st idx end, 2nd idx start, 2nd idx end), by default None
+        with_df : DF object, optional
+            molecular density-fitting object used instead of the periodic one, by default None
 
         Returns
         -------
         eri_3d : double 3d array
             three-center density-fitting matrix in MO in a block
         """
+        if with_df is not None:
+            # PDEP factors are a molecular DF object [R, nao_pair]: loop(), no k-point sr_loop
+            return GWAC_mol.loop_ao2mo(self, mo_coeff=mo_coeff, ijslice=ijslice, with_df=with_df)
         if mo_coeff is None:
             mo_coeff = self.mo_coeff
         nmo = mo_coeff.shape[1]

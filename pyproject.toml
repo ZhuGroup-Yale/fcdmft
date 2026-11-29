@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fcdmft"
+version = "0.0.1"
+description = "Full-cell dynamical mean-field theory and GW+DMFT based on PySCF"
+readme = "README.md"
+
+[tool.setuptools.packages.find]
+include = ["fcdmft", "fcdmft.*"]
+
+[tool.setuptools.package-data]
+"fcdmft.gw.minimax" = ["*.h5", "*.json", "data/*.json.gz", "test/data/*.json"]

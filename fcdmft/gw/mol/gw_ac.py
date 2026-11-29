@@ -19,20 +19,19 @@ from pyscf import df, dft, lib, scf
 from pyscf.ao2mo._ao2mo import nr_e2
 from pyscf.lib import einsum, logger, temporary_env
 from pyscf.mp.mp2 import get_nocc, get_nmo, get_frozen_mask
-from pyscf.pbc.mpitools.mpi_helper import safeAllreduceInPlace
 from pyscf.scf.addons import _fermi_smearing_occ, _gaussian_smearing_occ, _smearing_optimize
 
+from fcdmft.dmft._mpi import allreduce_inplace, comm
 from fcdmft.ac.grids import _get_scaled_legendre_roots
 from fcdmft.ac.pade import PadeAC
 from fcdmft.ac.two_pole import TwoPoleAC
 from fcdmft.utils import arraymath
 from fcdmft.utils.arraymath import mkslice
 from fcdmft.df.incore import cholesky_eri_mo
+from fcdmft.utils import pdep_mol
 
-from mpi4py import MPI
-rank = MPI.COMM_WORLD.Get_rank()
-size = MPI.COMM_WORLD.Get_size()
-comm = MPI.COMM_WORLD
+rank = comm.rank
+size = comm.size
 
 def kernel(gw):
     # local variables for convenience
@@ -48,10 +47,22 @@ def kernel(gw):
     mo_energy_frz = _mo_energy_without_core(gw, gw.mo_energy)
     mo_coeff_frz = _mo_without_core(gw, gw.mo_coeff)
 
-    if gw.Lpq is None and (not gw.outcore):
+    if gw.pdep:
+        assert gw.pdep_eig_threshold is not None or gw.pdep_nvec is not None
         with temporary_env(gw.with_df, verbose=0), temporary_env(gw.mol, verbose=0):
-            gw.Lpq = gw.ao2mo(mo_coeff_frz)
-    Lpq = gw.Lpq
+            if gw.outcore:
+                # pdep_df is used as gw.with_df by get_sigma_outcore
+                pdep_df, gw.pdep_eigvals = pdep_mol.reduced_df(gw, mo_energy_frz, mo_coeff_frz, comm=comm)
+                Lpq = None
+            else:
+                mo_occ_frz = _mo_energy_without_core(gw, gw.mo_occ)
+                Lpq, gw.pdep_eigvals = pdep_mol.reduced_lpq(gw, mo_energy_frz, mo_occ_frz, mo_coeff_frz)
+    else:
+        pdep_df = None
+        if gw.Lpq is None and (not gw.outcore):
+            with temporary_env(gw.with_df, verbose=0), temporary_env(gw.mol, verbose=0):
+                gw.Lpq = gw.ao2mo(mo_coeff_frz)
+        Lpq = gw.Lpq
 
     # mean-field exchange-correlation
     with temporary_env(mf, verbose=0), temporary_env(mf.mol, verbose=0):
@@ -61,6 +72,7 @@ def kernel(gw):
     # exchange self-energy
     if gw.vhf_df and gw.outcore is False:
         # TODO: support smearing
+        # TODO: PDEP + vhf_df builds vk from the reduced Lpq
         vk = -einsum('Lpi,Liq->pq', Lpq[:, :, :nocc], Lpq[:, :nocc, :])
     else:
         vk = gw.get_sigma_exchange(mo_coeff=mo_coeff_frz)
@@ -75,9 +87,10 @@ def kernel(gw):
 
     # compute self-energy on imaginary axis
     if gw.outcore:
+        # with PDEP, the projected AO factors stand in for gw.with_df, so get_sigma_outcore runs with naux = R
         sigmaI, omega = get_sigma_outcore(
             gw, orbs_frz, quad_freqs, quad_wts, ef, mo_energy_frz, mo_coeff_frz, iw_cutoff=gw.ac_iw_cutoff,
-            eval_freqs=eval_freqs_with_zero, fullsigma=gw.fullsigma
+            eval_freqs=eval_freqs_with_zero, fullsigma=gw.fullsigma, with_df=pdep_df
         )
     else:
         sigmaI, omega = get_sigma(
@@ -645,7 +658,7 @@ def get_sigma(
 
 
 def get_sigma_outcore(gw, orbs, quad_freqs, quad_wts, ef, mo_energy, mo_coeff, mo_occ=None,
-                      iw_cutoff=None, eval_freqs=None, mo_energy_w=None, fullsigma=False):
+                      iw_cutoff=None, eval_freqs=None, mo_energy_w=None, fullsigma=False, with_df=None):
     """Low-memory routine to compute GW correlation self-energy on imaginary axis.
     See equation 62 and 62 in 10.1088/1367-2630/14/5/053020,
     and equation 27 in doi.org/10.1021/acs.jctc.0c00704.
@@ -677,6 +690,8 @@ def get_sigma_outcore(gw, orbs, quad_freqs, quad_wts, ef, mo_energy, mo_coeff, m
         orbital energy in W, by default None
     fullsigma : bool, optional
         calculate off-diagonal elements, by default False
+    with_df : DF object, optional
+        density-fitting object used instead of gw.with_df (PDEP passes the projected factors), by default None
 
     Returns
     -------
@@ -693,8 +708,12 @@ def get_sigma_outcore(gw, orbs, quad_freqs, quad_wts, ef, mo_energy, mo_coeff, m
     nw = len(quad_freqs)
     nw2 = len(eval_freqs)
     norbs = len(orbs)
-    with temporary_env(gw.with_df, verbose=0), temporary_env(gw.mol, verbose=0):
-        naux = gw.with_df.get_naoaux()
+    # with_df replaces gw.with_df (PDEP passes the projected factors, naux = R)
+    loop_kw = {} if with_df is None else {'with_df': with_df}
+    if with_df is None:
+        with_df = gw.with_df
+    with temporary_env(with_df, verbose=0), temporary_env(gw.mol, verbose=0):
+        naux = with_df.get_naoaux()
 
     mo_energy_g = mo_energy
     if mo_energy_w is None:
@@ -742,7 +761,7 @@ def get_sigma_outcore(gw, orbs, quad_freqs, quad_wts, ef, mo_energy, mo_coeff, m
             orb_start = i * gw.segsize
             orb_end = min((i + 1) * gw.segsize, nocc)
             ijslice = (orb_start, orb_end, nocc, nmo)
-        Lia = gw.loop_ao2mo(mo_coeff=mo_coeff, ijslice=ijslice)
+        Lia = gw.loop_ao2mo(mo_coeff=mo_coeff, ijslice=ijslice, **loop_kw)
 
         for w in range(nw):
             if hasattr(gw._scf, 'sigma'):
@@ -782,8 +801,7 @@ def get_sigma_outcore(gw, orbs, quad_freqs, quad_wts, ef, mo_energy, mo_coeff, m
             del Pia
         del Lia
 
-    if size > 1:
-        safeAllreduceInPlace(comm, Pi)
+    allreduce_inplace(comm, Pi)
 
     #for w in range(nw):
     #    Pi[w] = np.linalg.inv(np.eye(naux) - Pi[w]) - np.eye(naux)
@@ -832,7 +850,7 @@ def get_sigma_outcore(gw, orbs, quad_freqs, quad_wts, ef, mo_energy, mo_coeff, m
         orb_start = i * gw.segsize
         orb_end = min((i + 1) * gw.segsize, nmo)
         ijslice = (orb_start, orb_end, 0, nmo)
-        Lpq = gw.loop_ao2mo(mo_coeff=mo_coeff, ijslice=ijslice)
+        Lpq = gw.loop_ao2mo(mo_coeff=mo_coeff, ijslice=ijslice, **loop_kw)
         l_slice = np.ascontiguousarray(Lpq[:, :, mkslice(orbs)].reshape(naux, -1))
         del Lpq
 
@@ -901,9 +919,8 @@ def get_sigma_outcore(gw, orbs, quad_freqs, quad_wts, ef, mo_energy, mo_coeff, m
                     overwrite_c=True,
                 )
 
-    if size > 1:
-        safeAllreduceInPlace(comm, sigma_real)
-        safeAllreduceInPlace(comm, sigma_imag)
+    allreduce_inplace(comm, sigma_real)
+    allreduce_inplace(comm, sigma_imag)
     sigma = sigma_real + 1.0j * sigma_imag
     if fullsigma is False:
         sigma = np.ascontiguousarray(sigma.transpose(1, 0))
@@ -1047,6 +1064,10 @@ class GWAC(lib.StreamObject):
         self.ac_pes_maxiter = 200  # max iteration in PES fitting
         self.ac_pes_disp = False
         self.ac_idx = None # indices of iw to use for AC fitting
+        self.pdep = False  # use projective dielectric eigenpotentials (PDEP) to reduce naux
+        self.pdep_nvec = None  # fixed PDEP rank; overrides the threshold
+        self.pdep_eig_threshold = 1e-3  # relative PDEP eigenvalue threshold
+        self.pdep_eig_tol = 1.0e-7  # negative-eigenvalue tolerance for the PDEP basis
         self.qpe_max_iter = 100  # max iteration in iteratively solving quasiparticle equation
         self.qpe_tol = 1.0e-6  # tolerance in Newton method for iteratively quasiparticle equation
         self.qpe_linearized = False  # use linearized quasiparticle equation
@@ -1070,6 +1091,7 @@ class GWAC(lib.StreamObject):
         self.ef = None  # Fermi level
         self.sigmaI = None  # self-energy in the imaginary axis
         self.acobj = None  # analytical continuation object
+        self.pdep_eigvals = None  # PDEP eigenvalues
 
         return
 
@@ -1085,6 +1107,13 @@ class GWAC(lib.StreamObject):
         log.info('off-diagonal self-energy = %s', self.fullsigma)
         log.info('GW density matrix = %s', self.rdm)
         log.info('density-fitting for exchange = %s', self.vhf_df)
+        log.info('use PDEP = %s', self.pdep)
+        if self.pdep:
+            if self.pdep_nvec is not None:
+                log.info('PDEP basis size = %s', self.pdep_nvec)
+            else:
+                log.info('PDEP threshold = %s', self.pdep_eig_threshold)
+            log.info('PDEP eigenvalue tolerance = %.1e', self.pdep_eig_tol)
         log.info('outcore for self-energy= %s', self.outcore)
         if self.outcore is True:
             log.info('outcore segment size = %d', self.segsize)
@@ -1137,6 +1166,9 @@ class GWAC(lib.StreamObject):
             self.ac_pade_npts = 18
             self.ac_pade_step_ratio = 5.0 / 6.0
 
+        if self.pdep and self.Lpq is not None:
+            logger.warn(self, 'PDEP does not use the preset Lpq, input Lpq is discarded')
+            self.Lpq = None
         if self.Lpq is None:
             self.initialize_df(auxbasis=self.auxbasis)
 
@@ -1203,7 +1235,7 @@ class GWAC(lib.StreamObject):
             Lpq = cholesky_eri_mo(self.mol, (mo_coeff, mo_coeff), auxbasis = self.with_df.auxbasis)
             return Lpq.reshape(Lpq.shape[0], nmo, nmo)
 
-    def loop_ao2mo(self, mo_coeff=None, ijslice=None):
+    def loop_ao2mo(self, mo_coeff=None, ijslice=None, with_df=None):
         """Transform density-fitting integral from AO to MO by block.
 
         Parameters
@@ -1212,14 +1244,18 @@ class GWAC(lib.StreamObject):
             coefficient from AO to MO, by default None
         ijslice : tuple, optional
             tuples for (1st idx start, 1st idx end, 2nd idx start, 2nd idx end), by default None
+        with_df : DF object, optional
+            density-fitting object used instead of self.with_df, by default None
 
         Returns
         -------
         eri_3d : double 3d array
             three-center density-fitting matrix in MO in a block
         """
+        if with_df is None:
+            with_df = self.with_df
         nmo = self.nmo
-        naux = self.with_df.get_naoaux()
+        naux = with_df.get_naoaux()
 
         mo = np.asarray(mo_coeff, order='F')
         if ijslice is None:
@@ -1227,7 +1263,6 @@ class GWAC(lib.StreamObject):
         nislice = ijslice[1] - ijslice[0]
         njslice = ijslice[3] - ijslice[2]
 
-        with_df = self.with_df
         mem_now = lib.current_memory()[0]
         max_memory = max(2000, (self.max_memory - mem_now) * 0.3)
         blksize = int(min(naux, max(with_df.blockdim, (max_memory * 1e6 / 8) / (nmo * nmo))))

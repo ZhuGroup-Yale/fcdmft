@@ -2,26 +2,27 @@
 
 import time, sys, os, h5py
 import numpy as np
-from scipy import linalg, optimize
-from scipy.optimize import least_squares
 
 from pyscf.lib import logger
 from pyscf import lib
-from fcdmft import solver
+from pyscf.pbc.scf.hf import SCF as PeriodicSCF
 from fcdmft.solver import scf_mu as scf
-from fcdmft.gw.pbc import krgw_gf
+from fcdmft.ac.pade import pade_thiele
 from fcdmft.gw.mol import gw_dc
 from fcdmft.utils import write
+from fcdmft.dmft.bath import (
+    _get_linear_freqs, _get_log_freqs, _get_scaled_legendre_roots, bath_fit, bath_fit_v,
+    get_bath, get_bath_direct, imp_ham, opt_bath, opt_bath_v_only,
+)
 from fcdmft.dmft.dmft_solver import mf_kernel, \
                 cc_gf, ucc_gf, dmrg_gf, udmrg_gf, cc_rdm, ucc_rdm, \
                 dmrg_rdm, udmrg_rdm, fci_gf, fci_rdm, get_gf, get_sigma
-from mpi4py import MPI
+from fcdmft.dmft._mpi import comm
 
 einsum = lib.einsum
 
-rank = MPI.COMM_WORLD.Get_rank()
-size = MPI.COMM_WORLD.Get_size()
-comm = MPI.COMM_WORLD
+rank = comm.rank
+size = comm.size
 
 # ****************************************************************************
 # core routines: kernel, mu_fit
@@ -114,11 +115,11 @@ def kernel(dmft, mu, wl=None, wh=None, occupancy=None, delta=None,
         if dmft.twist_average:
             sigma_kgw_band = dmft.get_kgw_sigma_TA(freqs, delta)
     else:
-        sigma_gw_imp = np.zeros((spin, nao, nao, nw), dtype=np.complex)
-        sigma_kgw = np.zeros((spin, nkpts, nao, nao, nw), dtype=np.complex)
+        sigma_gw_imp = np.zeros((spin, nao, nao, nw), dtype=np.complex128)
+        sigma_kgw = np.zeros((spin, nkpts, nao, nao, nw), dtype=np.complex128)
         if dmft.twist_average:
             nkpts_band = dmft.hcore_k_band.shape[1]
-            sigma_kgw_band = np.zeros((spin, nkpts_band, nao, nao, nw), dtype=np.complex)
+            sigma_kgw_band = np.zeros((spin, nkpts_band, nao, nao, nw), dtype=np.complex128)
 
     # write GW self-energy (trace)
     tmpdir = 'dmft_tmp'
@@ -138,9 +139,9 @@ def kernel(dmft, mu, wl=None, wh=None, occupancy=None, delta=None,
         assert (sigma0.shape == (spin,nao,nao,nw))
         sigma = sigma0.copy()
     else:
-        sigma = np.zeros([spin,nao,nao,nw], dtype=np.complex)
+        sigma = np.zeros([spin,nao,nao,nw], dtype=np.complex128)
     '''
-    sigma = np.zeros([spin,nao,nao,nw], dtype=np.complex)
+    sigma = np.zeros([spin,nao,nao,nw], dtype=np.complex128)
     dmft.sigma = sigma
 
     # gf0_cell: local GF; gf_cell: lattice GF
@@ -483,365 +484,6 @@ def mu_fit(dmft, mu0, occupancy, himp, eri_imp, dm0, step=0.03, trust_region=0.0
 
     return mu
 
-# ****************************************************************************
-# bath numerical optimization : opt_bath, opt_bath_v_only
-# ****************************************************************************
-
-def opt_bath(bath_e, bath_v, hyb, freqs, delta, nw_org, diag_only=False, orb_fit=None):
-    '''
-    Optimize bath energies and couplings for minimizing bath discretization error
-
-    Args:
-         bath_e : (spin, nb_per_e * nw_org) ndarray
-         bath_v : (spin, nimp, nb_per_e * nw_org) ndarray
-         hyb : (spin, nimp, nimp, nw) ndarray
-         freqs : (nw) 1darray, fitting grids
-         delta : float
-         nw_org : interger, number of bath energies
-         diag_only : bool, only fit diagonal hybridization
-         orb_fit : list, orbitals with x5 weight in optimization
-
-    Returns:
-         bath_e_opt : (spin, nb_per_e * nw_org) ndarray
-         bath_v_opt : (spin, nimp, nb_per_e * nw_org) ndarray
-    '''
-    # TODO: allow different number of bath orbitals at bath energies
-    # TODO: choose to add optimization weights for different hyb elements (diag, 3d/4d)
-    spin, nimp, nbath = bath_v.shape
-    nb_per_e = nbath // nw_org
-    v_opt = np.zeros((spin, nw_org+nimp*nbath))
-    min_bound = []; max_bound = []
-    for i in range(nw_org+nimp*nbath):
-        if i < nw_org:
-            min_bound.append(freqs[0])
-            max_bound.append(freqs[-1])
-        else:
-            min_bound.append(-np.inf)
-            max_bound.append(np.inf)
-
-    for s in range(spin):
-        if s == 0:
-            v0 = np.concatenate([bath_e[s][:nw_org], bath_v[s].reshape(-1)])
-            try:
-                xopt = least_squares(bath_fit, v0, jac='2-point', method='trf', bounds=(min_bound,max_bound), xtol=1e-8,
-                     gtol=1e-6, max_nfev=500, verbose=1, args=(hyb[s], bath_v[s], freqs, delta, nw_org, diag_only, orb_fit))
-            except:
-                xopt = least_squares(bath_fit, v0, jac='2-point', method='lm', xtol=1e-8,
-                     gtol=1e-6, max_nfev=500, verbose=1, args=(hyb[s], bath_v[s], freqs, delta, nw_org, diag_only, orb_fit))
-            v_opt[s] = xopt.x.copy()
-        else:
-            v0 = bath_v[s].reshape(-1)
-            try:
-                xopt = least_squares(bath_fit_v, v0, jac='2-point', method='trf', xtol=1e-8,
-                             gtol=1e-6, max_nfev=500, verbose=1,
-                             args=(v_opt[0][:nw_org], hyb[s], bath_v[s], freqs, delta, nw_org, diag_only, orb_fit))
-            except:
-                xopt = least_squares(bath_fit_v, v0, jac='2-point', method='lm', xtol=1e-8,
-                             gtol=1e-6, max_nfev=500, verbose=1,
-                             args=(v_opt[0][:nw_org], hyb[s], bath_v[s], freqs, delta, nw_org, diag_only, orb_fit))
-            v_opt[s][nw_org:] = xopt.x.copy()
-            v_opt[s][:nw_org] = v_opt[0][:nw_org]
-
-    bath_e_opt = np.zeros_like(bath_e)
-    bath_v_opt = np.zeros_like(bath_v)
-    for s in range(spin):
-        bath_v_opt[s] = v_opt[s][nw_org:].reshape(nimp, nbath)
-        en = v_opt[s][:nw_org]
-        for ip in range(nb_per_e):
-            for iw in range(nw_org):
-                bath_e_opt[s, ip*nw_org + iw] = en[iw]
-
-    return bath_e_opt, bath_v_opt
-
-def bath_fit(v, hyb, bath_v, omega, delta, nw_org, diag_only, orb_fit):
-    '''
-    Least square of hybridization fitting error
-    '''
-    nimp, nbath = bath_v.shape
-    nb_per_e = nbath // nw_org
-    en = v[:nw_org]
-    v = v[nw_org:].reshape(nimp, nb_per_e, nw_org)
-    w_en = 1./(omega[:,None] + 1j*delta - en[None,:])
-    if not diag_only:
-        J = einsum('ikn,jkn->ijn',v,v)
-        hyb_now = einsum('ijn,wn->ijw',J,w_en)
-        f = hyb_now - hyb
-        if orb_fit:
-            for i in orb_fit:
-                f[i,i,:] = 5. * f[i,i,:]
-    else:
-        J = einsum('ikn,ikn->in',v,v)
-        hyb_now = einsum('in,wn->iw',J,w_en)
-        f = hyb_now - einsum('iiw->iw', hyb)
-        if orb_fit:
-            for i in orb_fit:
-                f[i,:] = 5. * f[i,:]
-    return np.array([f.real,f.imag]).reshape(-1)
-
-def opt_bath_v_only(bath_e, bath_v, hyb, freqs, delta, nw_org, diag_only=False, orb_fit=None):
-    '''
-    Optimize bath couplings only for minimizing bath discretization error
-    '''
-    spin, nimp, nbath = bath_v.shape
-    v_opt = np.zeros((spin, nimp*nbath))
-    bath_v_opt = np.zeros_like(bath_v)
-    for s in range(spin):
-        v0 = bath_v[s].reshape(-1)
-        try:
-            xopt = least_squares(bath_fit_v, v0, jac='2-point', method='trf', xtol=1e-10,
-                         gtol = 1e-10, max_nfev=500, verbose=1,
-                         args=(bath_e[s][:nw_org], hyb[s], bath_v[s], freqs, delta, nw_org, diag_only, orb_fit))
-        except:
-            xopt = least_squares(bath_fit_v, v0, jac='2-point', method='lm', xtol=1e-10,
-                         gtol = 1e-10, max_nfev=500, verbose=1,
-                         args=(bath_e[s][:nw_org], hyb[s], bath_v[s], freqs, delta, nw_org, diag_only, orb_fit))
-        v_opt[s] = xopt.x.copy()
-        bath_v_opt[s] = v_opt[s].reshape(nimp, nbath)
-
-    return bath_v_opt
-
-def bath_fit_v(v, bath_e, hyb, bath_v, omega, delta, nw_org, diag_only, orb_fit):
-    '''
-    Least square of hybridization fitting error
-    '''
-    nval, nbath  = bath_v.shape
-    nb_per_e = nbath // nw_org
-    v = v.reshape(nval, nb_per_e, nw_org)
-    w_en = 1./(omega[:,None] + 1j*delta - bath_e[None,:])
-    if not diag_only:
-        J = einsum('ikn,jkn->ijn',v,v)
-        hyb_now = einsum('ijn,wn->ijw',J,w_en)
-        f = hyb_now - hyb
-        if orb_fit:
-            for i in orb_fit:
-                f[i,i,:] = 5. * f[i,i,:]
-    else:
-        J = einsum('ikn,ikn->in',v,v)
-        hyb_now = einsum('in,wn->iw',J,w_en)
-        f = hyb_now - einsum('iiw->iw', hyb)
-        if orb_fit:
-            for i in orb_fit:
-                f[i,:] = 5. * f[i,:]
-    return np.array([f.real,f.imag]).reshape(-1)
-
-# ****************************************************************************
-# bath discretization grids : legendre, linear, log 
-# ****************************************************************************
-
-def _get_scaled_legendre_roots(wl, wh, nw):
-    '''
-    Scale nw Legendre roots, which lie in the
-    interval [-1, 1], so that they lie in [wl, wh]
-
-    Returns:
-        freqs : 1D ndarray
-        wts : 1D ndarray
-    '''
-    freqs, wts = np.polynomial.legendre.leggauss(nw)
-    freqs += 1
-    freqs *= (wh - wl) / 2.
-    freqs += wl
-    wts *= (wh - wl) / 2.
-    return freqs, wts
-
-def _get_linear_freqs(wl, wh, nw):
-    freqs = np.linspace(wl, wh, nw)
-    wts = np.ones([nw]) * (wh - wl) / (nw - 1.)
-    return freqs, wts
-
-def _get_log_freqs(wl, wh, nw, expo=1.3):
-    '''
-    Scale nw logorithmic roots on [wl, wh],
-    with a given exponent
-
-    Returns:
-        freqs : 1D ndarray
-    '''
-    if (nw % 2 == 1):
-        n = nw // 2
-        nlist = np.arange(n)
-        wpos = 1./(expo ** (nlist))
-        freqs1 = (wh + wl)/2. + wpos * (wh - wl)/2.
-        freqs2 = (wh + wl)/2. - wpos * (wh - wl)/2.
-        freqs = np.concatenate([freqs1,freqs2,[(wh+wl)/2.]])
-        freqs = np.sort(freqs)
-    if (nw % 2 == 0):
-        n = nw // 2
-        nlist = np.arange(n-1)
-        nlist = np.append(nlist,[n+n//5])
-        wpos = 1./(expo ** (nlist))
-        freqs1 = (wh + wl)/2. + wpos * (wh - wl)/2.
-        freqs2 = (wh + wl)/2. - wpos * (wh - wl)/2.
-        freqs = np.concatenate([freqs1,freqs2])
-        freqs = np.sort(freqs)
-    return freqs
-
-# ****************************************************************************
-# Hamiltonian routines : imp_ham, get_bath
-# ****************************************************************************
-
-def imp_ham(hcore_cell, eri_cell, bath_v, bath_e, ncore):
-    '''
-    Construct impurity Hamiltonian
-
-    Args:
-         hcore_cell: (spin, nimp, nimp) ndarray
-         eri_cell: (spin*(spin+1)/2, nimp*4) ndarray
-         bath_v: (spin, nval, nval*nw) ndarray
-         bath_e: (spin, nval*nw) ndarray
-         ncore: interger
-
-    Returns:
-         himp: (spin, nimp+nb, nimp+nb) ndarray
-         eri_imp: (spin*(spin+1)/2, (nimp+nb)*4) ndarray
-    '''
-    spin, nao = hcore_cell.shape[0:2]
-    nbath = bath_e.shape[-1]
-    nval = bath_v.shape[1] + ncore
-    himp = np.zeros([spin, nao+nbath, nao+nbath])
-    himp[:,:nao,:nao] = hcore_cell
-    himp[:,ncore:nval,nao:] = bath_v
-    himp[:,nao:,ncore:nval] = bath_v.transpose(0,2,1)
-    for s in range(spin):
-        himp[s,nao:,nao:] = np.diag(bath_e[s])
-
-    eri_imp = np.zeros([spin*(spin+1)//2, nao+nbath, nao+nbath, nao+nbath, nao+nbath])
-    eri_imp[:,:nao,:nao,:nao,:nao] = eri_cell
-    return himp, eri_imp
-
-def get_bath(hyb, freqs, wts):
-    '''
-    Convert hybridization function
-    to bath couplings and energies,
-    linear or gauss discretization
-
-    Args:
-        hyb : (spin, nimp, nimp, nw) ndarray
-        freqs : (nw) ndarray
-        wts : (nw) ndarray, wts at freq pts
-
-    Returns:
-        bath_v : (spin, nimp, nimp*nw) ndarray
-        bath_e : (spin, nimp*nw) ndarray
-    '''
-    nw = len(freqs)
-    wh = max(freqs)
-    wl = min(freqs)
-    spin, nimp = hyb.shape[0:2]
-
-    dw = (wh - wl) / (nw - 1)
-    # Eq. (6), arxiv:1507.07468
-    v2 = -1./np.pi * np.imag(hyb)
-
-    # simple discretization of bath, Eq. (9), arxiv:1507.07468
-    v = np.empty_like(v2)
-
-    for s in range(spin):
-        for iw in range(nw):
-            eig, vec = linalg.eigh(v2[s,:,:,iw])
-            # although eigs should be positive, there
-            # could be numerical-zero negative eigs: check this
-            neg_eigs = [e for e in eig if e < 0]
-            if rank == 0:
-                if not np.allclose(neg_eigs, 0):
-                    log = logger.Logger(sys.stdout, 4)
-                    for neg_eig in neg_eigs:
-                        log.warn('hyb eval = %.8f', neg_eig)
-            # set negative eigs to 0
-            for k in range(len(eig)):
-                if eig[k] < 0:
-                    eig[k] = 0.
-            v[s,:,:,iw] = np.dot(vec, np.diag(np.sqrt(np.abs(eig)))) * \
-                        np.sqrt(wts[iw])
-
-    # bath_v[p,k_n] is the coupling btw impurity site p and bath orbital k
-    # (total number nw=nbath) belonging to bath n (total number nimp)
-    bath_v = v.reshape([spin, nimp, nimp*nw])
-    bath_e = np.zeros([spin, nimp*nw])
-
-    # bath_e is [nimp*nw] array, with entries
-    # w1, w2 ... wn, w1, w2 ... wn, ...
-    for s in range(spin):
-        for ip in range(nimp):
-            for iw in range(nw):
-                bath_e[s, ip*nw + iw] = freqs[iw]
-
-    return bath_v, bath_e
-
-def get_bath_direct(hyb, freqs, nw_org):
-    """
-    Convert hybridization function
-    to bath couplings and energies,
-    log or direct discretization
-
-    Args:
-        hyb : (spin, nimp, nimp, nw) ndarray
-        freqs : (nw) ndarray
-        nw_org: integer, number of bath energies
-
-    Returns:
-        bath_v : (spin, nimp, nimp*nw_org) ndarray
-        bath_e : (spin, nimp*nw_org) ndarray
-    """
-    nw = len(freqs)
-    wmult = nw // nw_org
-    wh = max(freqs)
-    wl = min(freqs)
-
-    # Eq. (6), arxiv:1507.07468
-    v2 = -1./np.pi * np.imag(hyb)
-
-    # direct discretization of bath, Eq. (7), arxiv:2003.06062 
-    spin, nimp, nimp, nw = v2.shape
-    J_int = np.zeros((spin, nimp,nimp,nw_org))
-    for s in range(spin):
-        for iw in range(nw_org):
-            for j in range(wmult):
-                J_int[s,:,:,iw] += (v2[s,:,:,iw*wmult+j] + v2[s,:,:,iw*wmult+j+1]) \
-                                * (freqs[iw*wmult+j+1] - freqs[iw*wmult+j]) / 2
-
-    v = np.empty_like(J_int)
-    en = np.zeros((spin, nw_org))
-
-    for s in range(spin):
-        for iw in range(nw_org):
-            eig, vec = linalg.eigh(J_int[s,:,:,iw])
-            # although eigs should be positive, there
-            # could be numerical-zero negative eigs: check this
-            neg_eigs = [e for e in eig if e < 0]
-            if rank == 0:
-                if not np.allclose(neg_eigs, 0):
-                    log = logger.Logger(sys.stdout, 4)
-                    for neg_eig in neg_eigs:
-                        log.warn('hyb eval = %.8f', neg_eig)
-            # set negative eigs to 0
-            for k in range(len(eig)):
-                if eig[k] < 0:
-                    eig[k] = 0.
-
-            v[s,:,:,iw] = np.dot(vec, np.diag(np.sqrt(np.abs(eig))))
-            e_sum = 0.
-            for j in range(wmult):
-                e_sum += (freqs[iw*wmult+j] * np.trace(v2[s,:,:,iw*wmult+j]) \
-                        + freqs[iw*wmult+j+1] * np.trace(v2[s,:,:,iw*wmult+j+1])) \
-                                * (freqs[iw*wmult+j+1] - freqs[iw*wmult+j]) / 2.
-            en[s,iw] = e_sum / np.trace(J_int[s,:,:,iw])
-
-    # bath_v[p,k_n] is the coupling btw impurity site p and bath orbital k
-    # (total number nw_org=nbath) belonging to bath n (total number nimp)
-    bath_v = v.reshape([spin, nimp, nimp*nw_org])
-    bath_e = np.zeros([spin, nimp*nw_org])
-
-    # bath_e is [nimp*nw_org] array, with entries
-    # w1, w2 ... wn, w1, w2 ... wn, ...
-    for s in range(spin):
-        for ip in range(nimp):
-            for iw in range(nw_org):
-                bath_e[s, ip*nw_org + iw] = en[s,iw]
-
-    return bath_v, bath_e
-
-
 class DMFT(lib.StreamObject):
     '''
     List of DMFT class parameters (self-consistent iterations)
@@ -866,6 +508,14 @@ class DMFT(lib.StreamObject):
     diis_space = 6
     diis_start_cycle = 1
     diis_file = None
+
+    def __new__(cls, *args, **kwargs):
+        """A periodic mean field selects the full-cell interface."""
+        kmf = args[0] if args else kwargs.get('kmf')
+        if cls is DMFT and isinstance(kmf, PeriodicSCF):
+            from fcdmft.dmft.fullcell import DMFT as FullCellDMFT
+            return FullCellDMFT(*args, **kwargs)
+        return super().__new__(cls)
 
     def __init__(self, hcore_k, JK_k, DM_k, eris, nval, ncore,
                  nbath, nb_per_e, disc_type='opt', solver_type='cc'):
@@ -1017,16 +667,16 @@ class DMFT(lib.StreamObject):
 
         nw = len(freqs)
         spin, nkpts, nao, nlo = C_mo_lo.shape
-        sigma = np.zeros([spin,nkpts,nao,nao,nw], dtype=np.complex)
+        sigma = np.zeros([spin,nkpts,nao,nao,nw], dtype=np.complex128)
         if coeff.ndim == 4:
             coeff = coeff[np.newaxis, ...]
         for s in range(spin):
             for k in range(nkpts):
                 for p in range(nao):
                     for q in range(nao):
-                        sigma[s,k,p,q] = krgw_gf.pade_thiele(freqs-ef+1j*eta, omega_fit, coeff[s,k,:,p,q])
+                        sigma[s,k,p,q] = pade_thiele(freqs-ef+1j*eta, omega_fit, coeff[s,k,:,p,q])
 
-        sigma_lo = np.zeros([spin,nkpts,nlo,nlo,nw], dtype=np.complex)
+        sigma_lo = np.zeros([spin,nkpts,nlo,nlo,nw], dtype=np.complex128)
         for s in range(spin):
             for iw in range(len(freqs)):
                 for k in range(nkpts):
@@ -1087,7 +737,7 @@ class DMFT(lib.StreamObject):
             for k in range(nkpts):
                 for p in range(nao):
                     for q in range(nao):
-                        sigma[s,k,p,q] = krgw_gf.pade_thiele(freqs-ef+1j*eta, omega_fit, coeff[s,k,:,p,q])
+                        sigma[s,k,p,q] = pade_thiele(freqs-ef+1j*eta, omega_fit, coeff[s,k,:,p,q])
                         sigma[s,k,p,q] += vk[s,k,p,q] - v_mf[s,k,p,q]
 
         if k_range is not None:
@@ -1184,16 +834,16 @@ class DMFT(lib.StreamObject):
 
             nw = len(freqs)
             spin, nkpts, nao, nlo = C_mo_lo.shape
-            sigma = np.zeros([spin,nkpts,nao,nao,nw], dtype=np.complex)
+            sigma = np.zeros([spin,nkpts,nao,nao,nw], dtype=np.complex128)
             if coeff.ndim == 4:
                 coeff = coeff[np.newaxis, ...]
             for s in range(spin):
                 for k in range(nkpts):
                     for p in range(nao):
                         for q in range(nao):
-                            sigma[s,k,p,q] = krgw_gf.pade_thiele(freqs-ef+1j*eta, omega_fit, coeff[s,k,:,p,q])
+                            sigma[s,k,p,q] = pade_thiele(freqs-ef+1j*eta, omega_fit, coeff[s,k,:,p,q])
  
-            sigma_lo = np.zeros([spin,nkpts,nlo,nlo,nw], dtype=np.complex)
+            sigma_lo = np.zeros([spin,nkpts,nlo,nlo,nw], dtype=np.complex128)
             for s in range(spin):
                 for iw in range(len(freqs)):
                     for k in range(nkpts):
@@ -1220,7 +870,7 @@ class DMFT(lib.StreamObject):
         omega_fit = np.asarray(feri['omega_fit'])
         feri.close()
 
-        sigma = np.zeros([spin,nao,nao,nw], dtype=np.complex)
+        sigma = np.zeros([spin,nao,nao,nw], dtype=np.complex128)
         if coeff.ndim == 3:
             coeff = coeff[np.newaxis, ...]
         for s in range(spin):
@@ -1476,11 +1126,11 @@ class DMFT(lib.StreamObject):
             if self.twist_average:
                 sigma_kgw_band = self.get_kgw_sigma_TA(freqs_comp, delta_comp)
         else:
-            sigma_gw_imp = np.zeros((spin, nao, nao, nw), dtype=np.complex)
-            sigma_kgw = np.zeros((spin, nkpts, nao, nao, nw), dtype=np.complex)
+            sigma_gw_imp = np.zeros((spin, nao, nao, nw), dtype=np.complex128)
+            sigma_kgw = np.zeros((spin, nkpts, nao, nao, nw), dtype=np.complex128)
             if self.twist_average:
                 nkpts_band = self.hcore_k_band.shape[1]
-                sigma_kgw_band = np.zeros((spin, nkpts_band, nao, nao, nw), dtype=np.complex)
+                sigma_kgw_band = np.zeros((spin, nkpts_band, nao, nao, nw), dtype=np.complex128)
 
         # remove GW double counting
         for w in range(nw):

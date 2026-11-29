@@ -16,6 +16,7 @@ from pyscf.lib import logger, temporary_env
 from pyscf.mp.mp2 import get_nocc, get_nmo, get_frozen_mask
 
 from fcdmft.gw.minimax.minimax_rpa import get_frequency_minimax_grid
+from fcdmft.gw.minimax.minimax_aux import get_frequency_aux_minimax_grid
 from fcdmft.ac.grids import _get_scaled_legendre_roots
 from fcdmft.gw.mol.gw_ac import get_rho_response, _mo_energy_without_core, _mo_without_core
 
@@ -56,7 +57,7 @@ def kernel(rpa, mo_energy, mo_coeff, Lpq=None, nw=None):
                 Lpq = rpa.ao2mo(mo_coeff)
 
     # Grids for integration on imaginary axis
-    freqs, wts = rpa.get_grids(nw=nw, mo_energy=mo_energy)
+    freqs, wts = rpa.get_grids(nw=nw, mo_energy=mo_energy, mo_coeff=mo_coeff)
 
     # Compute HF exchange energy (EXX)
     e_hf = rpa.get_ehf()
@@ -96,9 +97,9 @@ def get_rpa_ecorr(rpa, Lpq, freqs, wts):
         RPA correlation energy
     """
     mo_energy = _mo_energy_without_core(rpa, rpa._scf.mo_energy)
+    mo_occ = _mo_energy_without_core(rpa, rpa.mo_occ)
     nw = len(freqs)
     naux = Lpq.shape[0]
-    mo_occ = rpa.mo_occ
 
     is_metal = hasattr(rpa._scf, 'sigma')
 
@@ -135,11 +136,11 @@ def get_rpa_ecorr_outcore(rpa, mo_coeff, freqs, wts):
         RPA correlation energy
     """
     mo_energy = _mo_energy_without_core(rpa, rpa._scf.mo_energy)
+    mo_occ = _mo_energy_without_core(rpa, rpa.mo_occ)
     nocc = rpa.nocc
     nw = len(freqs)
     nmo = rpa.nmo
     naux = rpa.with_df.get_naoaux()
-    mo_occ = rpa.mo_occ
 
     is_metal = False
     mo_occ_1d = np.array(mo_occ).reshape(-1)
@@ -246,7 +247,11 @@ def get_rpa_ecorr_outcore(rpa, mo_coeff, freqs, wts):
 
 
 def get_idx_metal(mo_occ, threshold=1.0e-6):
-    """Get index of occupied/virtual/fractional orbitals of metals.
+    """Get occupied, fractional, and virtual orbital indexes for metals.
+
+    With Fermi smearing, all partially-filled bands can fall just below 2,
+    leaving no strictly occupied orbitals. Treat the leading non-virtual
+    block as fractional in that case.
 
     Parameters
     ----------
@@ -266,7 +271,9 @@ def get_idx_metal(mo_occ, threshold=1.0e-6):
     """
     idx_occ = np.where(mo_occ > 2.0 - threshold)[0]
     idx_vir = np.where(mo_occ < threshold)[0]
-    idx_frac = list(range(idx_occ[-1] + 1, idx_vir[0]))
+    frac_start = idx_occ[-1] + 1 if idx_occ.size else 0
+    frac_stop = idx_vir[0] if idx_vir.size else len(mo_occ)
+    idx_frac = np.arange(frac_start, frac_stop)
 
     return idx_occ, idx_frac, idx_vir
 
@@ -425,6 +432,7 @@ class RPA(lib.StreamObject):
         # options
         self.frozen = frozen  # frozen orbital options
         self.grids_alg = 'legendre'  # algorithm to generate grids
+        self.beta_aux = 24000.0  # auxiliary minimax parameter (Ha^-1), not 1 / SCF sigma
         self.acfd_exx = False  # calculate ACFD exchange energy
         self.outcore = False  # low-memory routine
         self.segsize = 60  # number of orbitals in one segment for outcore
@@ -452,6 +460,8 @@ class RPA(lib.StreamObject):
         if self.frozen is not None:
             log.info('frozen orbitals = %s', str(self.frozen))
         log.info('grid type = %s', self.grids_alg)
+        if self.grids_alg == 'aux_minimax':
+            log.info('auxiliary minimax beta_aux = %g Ha^-1', self.beta_aux)
         log.info('ACFD exchange energy = %s', self.acfd_exx)
         log.info('outcore mode = %s', self.outcore)
         if self.outcore is True:
@@ -612,7 +622,7 @@ class RPA(lib.StreamObject):
         eri_3d = np.vstack(eri_3d).reshape(naux, nislice, njslice)
         return eri_3d
 
-    def get_grids(self, alg=None, nw=None, mo_energy=None):
+    def get_grids(self, alg=None, nw=None, mo_energy=None, mo_coeff=None, mo_occ=None):
         """Generate grids for integration.
 
         Parameters
@@ -623,6 +633,15 @@ class RPA(lib.StreamObject):
             number of grids, by default None
         mo_energy : double 1d array, optional
             orbital energy, used for minimax grids, by default None
+        mo_coeff : double 2d array, optional
+            orbital coefficients, used by aux_minimax to exclude exact padding
+        mo_occ : double 1d array, optional
+            orbital occupations, used by aux_minimax to validate padding
+
+        Notes
+        -----
+        aux_minimax uses self.beta_aux (default 24000 Ha^-1), independently of SCF smearing.
+        Convergence tests for both nw and beta_aux for metallic systems are needed.
 
         Returns
         -------
@@ -643,6 +662,13 @@ class RPA(lib.StreamObject):
             E_min, E_max = mo_energy[self.nocc] - mo_energy[self.nocc - 1], mo_energy[-1] - mo_energy[0]
             E_range = E_max / E_min
             freqs, wts = get_frequency_minimax_grid(nw, E_range)
+        elif alg == 'aux_minimax':
+            nw = 30 if nw is None else nw
+            if mo_coeff is None:
+                mo_coeff = _mo_without_core(self, self._scf.mo_coeff)
+            if mo_occ is None:
+                mo_occ = np.asarray(self._scf.mo_occ)[self.get_frozen_mask()]
+            freqs, wts = get_frequency_aux_minimax_grid(nw, mo_energy, mo_coeff, mo_occ, beta_aux=self.beta_aux)
         else:
             raise NotImplementedError('Grids algorithm not implemented!')
 
