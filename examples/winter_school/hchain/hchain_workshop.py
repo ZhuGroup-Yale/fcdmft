@@ -1,4 +1,4 @@
-"""Periodic H-chain GW+DMFT workshop. Run both parts or select one with --part."""
+"""Periodic H-chain GW+DMFT workshop. Run all three parts or select one with --part."""
 
 import argparse
 from contextlib import chdir, contextmanager
@@ -18,6 +18,10 @@ from fcdmft.gw.pbc.krgw_ac import KRGWAC, get_ef
 from hchain_analysis import branch_spectra, minimum_gap, save_comparison, show_dos
 
 
+# Saved periodic EOM-CCSD IP and EA (eV) for 1.2/1.3 Å on the 12-point mesh at |kz| = 1/2.
+WEAK_CHAIN_EOM = minimum_gap([7.0022949147], [2.5263075079], [0.5])
+
+
 @contextmanager
 def timed_step(timings, name):
     print(f'  {name} ...', flush=True)
@@ -26,12 +30,13 @@ def timed_step(timings, name):
     timings[name] = perf_counter() - start
 
 
-def chain_integrals():
+def chain_integrals(short_bond=1.0):
     """Build the dimerized chain and the k-point pair integrals needed for GW."""
-    cell = gto.Cell(atom='H 5 5 0.75; H 5 5 1.75', a=np.diag([10., 10., 2.5]),
+    atoms = [('H', (5., 5., 0.75)), ('H', (5., 5., 0.75 + short_bond))]
+    cell = gto.Cell(atom=atoms, a=np.diag([10., 10., 2.5]),
                     unit='angstrom', basis='gth-dzvp', pseudo='gth-hf-rev',
                     precision=1e-8, max_memory=3000, verbose=2).build()
-    kpts = cell.make_kpts([1, 1, 9], wrap_around=True)
+    kpts = cell.make_kpts([1, 1, 12], wrap_around=True)
     rsdf = df.RSDF(cell, kpts)
     rsdf.auxbasis = df.aug_etb(cell, beta=2.0)
     rsdf.build(j_only=False)
@@ -70,23 +75,27 @@ def band_edge_eom(hf, edge_k):
 def run(parts):
     if lib.num_threads() != 1:
         lib.num_threads(1)
-    start = perf_counter()
-    timings = {}
-    with timed_step(timings, 'Density-fitting integrals'):
-        rsdf = chain_integrals()
-    kz = rsdf.cell.get_scaled_kpts(rsdf.kpts)[:, 2]
-    edge_k = np.flatnonzero(np.isclose(kz, 4/9)).item()
     energy_eV = np.linspace(-12., 12., 121)
     eta_eV = 0.4
     hf = eom = None
     embeddings = {}
+    integrals = {}
 
     for part in parts:
-        name = {1: 'PBE', 2: 'HF'}[part]
+        start = perf_counter()
+        timings = {}
+        name = {1: 'PBE', 2: 'HF', 3: 'PBE'}[part]
+        short_bond = 1.2 if part == 3 else 1.0
+        if short_bond not in integrals:
+            with timed_step(timings, 'Density-fitting integrals'):
+                integrals[short_bond] = chain_integrals(short_bond)
+        rsdf = integrals[short_bond]
+        kz = rsdf.cell.get_scaled_kpts(rsdf.kpts)[:, 2]
+        edge_k = np.flatnonzero(np.isclose(np.abs(kz), 0.5)).item()
         method = f'GW@{name}+DMFT'
         folder = Path(f'hchain_part{part}')
         folder.mkdir(exist_ok=True)
-        print(f'Part {part}: {name} → GW@{name} → {method}', flush=True)
+        print(f'Part {part}: {short_bond:.1f}/{2.5-short_bond:.1f} Å · {name} → GW@{name} → {method}', flush=True)
 
         # Steps 1 and 2. Each starting point has its own GW and DMFT files.
         with chdir(folder):
@@ -100,7 +109,7 @@ def run(parts):
             with timed_step(timings, f'GW@{name}'):
                 gw = KRGWAC(kmf).set(fullsigma=True, fc=False).run()
 
-            # Steps 3 and 4. The two valence IAOs couple to 8 × 2 direct bath orbitals.
+            # Steps 3 and 4. Allocate two bath orbitals per energy bin for the two valence IAOs.
             dmft = DMFT(kmf, kgw=gw).set(
                 minao={'H': 'gth-szv'}, ncore=0, nval=2, disc_type='direct', nbath=8,
                 nb_per_e=2, wl=-0.5, wh=1., delta=0.1, solver_type='cc',
@@ -112,44 +121,48 @@ def run(parts):
             if not dmft.converged:
                 raise RuntimeError(f'{method} did not converge in {dmft.cycles} cycles')
 
-            # Step 5. Align the spectra to the HF midgap and fit the edges at +4/9.
-            if hf is None:
+            # Step 5. Parts I and II share the HF midgap. Part III uses its own PBE midgap.
+            if part != 3 and hf is None:
                 with timed_step(timings, 'HF'):
                     hf = mean_field('HF', rsdf)
-            midgap_eV = get_ef(hf, hf.mo_energy) * HARTREE2EV
+            reference = 'PBE' if part == 3 else 'HF'
+            ref_mf = kmf if part == 3 else hf
+            midgap_eV = get_ef(ref_mf, ref_mf.mo_energy) * HARTREE2EV
             omega = (energy_eV + midgap_eV) / HARTREE2EV
             mor_freqs = np.linspace(omega[0], omega[-1], 12)
             with timed_step(timings, 'Lattice DOS'):
                 dos, gw_dos = dmft.get_ldos_latt(omega, eta_eV / HARTREE2EV, mor_freqs=mor_freqs)
             curves, gaps = branch_spectra(name, kmf, dos, gw_dos, energy_eV, midgap_eV,
                                           eta_eV, k_indices=[edge_k])
-            if eom is None:
+            if part != 3 and eom is None:
                 with timed_step(timings, 'Periodic EOM-CCSD'):
                     eom = band_edge_eom(hf, edge_k)
 
-        show_dos(energy_eV, curves, f'{name} starting point', folder / 'dos.png', display=False)
-        table = save_comparison(folder, energy_eV, curves, gaps, eom, eom_source='live')
+        show_dos(energy_eV, curves, f'{name} starting point', folder / 'dos.png', reference=reference, display=False)
+        table = save_comparison(folder, energy_eV, curves, gaps, WEAK_CHAIN_EOM if part == 3 else eom,
+                                eom_source='supplied' if part == 3 else 'live', reference=reference)
         elapsed = perf_counter() - start
-        summary = dict(method=method, mu_Ha=float(dmft.mu), hf_midgap_eV=float(midgap_eV),
+        summary = dict(method=method, mu_Ha=float(dmft.mu),
                        cycles=dmft.cycles, hyb_residual_Ha=float(dmft.hyb_residual),
                        stage_times_s=timings, total_with_analysis_s=elapsed)
+        summary[f'{reference.lower()}_midgap_eV'] = float(midgap_eV)
         (folder / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
         print(f'{dmft.cycles} DMFT cycles, |Δhyb| = {dmft.hyb_residual:.2e} Ha')
-        print(f'IP, EA and gap at kz = +4/9 (eV)\n{table}')
+        print(f'IP, EA and gap at kz = 1/2 (eV)\n{table}')
         print(f'Part {part} finished in {elapsed:.1f} s. Results in {folder.resolve()}', flush=True)
-        embeddings[method] = curves[method]
-        start = perf_counter()
-        timings = {}
+        if part != 3:
+            embeddings[method] = curves[method]
+            hf_midgap_eV = midgap_eV
 
     if len(embeddings) == 2:
-        edges = -np.array([eom['IP_eV'], eom['EA_eV']]) - midgap_eV
+        edges = -np.array([eom['IP_eV'], eom['EA_eV']]) - hf_midgap_eV
         show_dos(energy_eV, embeddings, 'GW+DMFT from the two starting points',
-                 folder / 'embedding-dos.png', eom_edges_eV=edges, display=False)
+                 Path('hchain_part2/embedding-dos.png'), eom_edges_eV=edges, display=False)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--part', type=int, choices=(1, 2),
-                        help='1: PBE starting point, 2: HF starting point (default: run both)')
+    parser.add_argument('--part', type=int, choices=(1, 2, 3),
+                        help='1: PBE, 2: HF, 3: PBE for the 1.2/1.3 Å chain (default: run all three)')
     part = parser.parse_args().part
-    run((1, 2) if part is None else (part,))
+    run((1, 2, 3) if part is None else (part,))
