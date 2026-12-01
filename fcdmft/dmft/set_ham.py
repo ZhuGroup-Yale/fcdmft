@@ -216,7 +216,7 @@ def set_ham(
         if nspin == 1:
             nocc = kmf.cell.nelectron // 2
             mol = gto_mol.M()
-            mol.verbose = 5 if rank == 0 else 0
+            mol.verbose = kmf.verbose if rank == 0 else 0
             mol.max_memory = kmf.cell.max_memory
             mf = scf_mol.RHF(mol)
             gw = GWGF(mf)
@@ -235,7 +235,7 @@ def set_ham(
         else:
             nocc = [int(np.sum(kmf.mo_occ[s][0])) for s in range(nspin)]
             mol = gto_mol.M()
-            mol.verbose = 5 if rank == 0 else 0
+            mol.verbose = kmf.verbose if rank == 0 else 0
             mol.max_memory = kmf.cell.max_memory
             mf = scf_mol.UHF(mol)
             from fcdmft.gw.mol.ugw_dc import UGWGF

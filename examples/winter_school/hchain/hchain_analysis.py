@@ -112,10 +112,10 @@ def plot_live_dos(ax, energy_eV, curves, reference='HF', *, eom_edges_eV=()):
     ax.legend(loc='upper center', frameon=False, fontsize=9)
 
 
-def show_dos(energy_eV, curves, title, filename, *, eom_edges_eV=(), display=True):
-    """Save and display a workshop DOS figure on the common HF-midgap axis."""
+def show_dos(energy_eV, curves, title, filename, *, eom_edges_eV=(), display=True, reference='HF'):
+    """Save and display a workshop DOS figure relative to the chosen midgap."""
     fig, ax = plt.subplots(figsize=(7.7, 3.6), layout='constrained')
-    plot_live_dos(ax, energy_eV, curves, eom_edges_eV=eom_edges_eV)
+    plot_live_dos(ax, energy_eV, curves, reference, eom_edges_eV=eom_edges_eV)
     ax.set_title(title)
     fig.savefig(filename, dpi=180)
     if display:
@@ -124,10 +124,10 @@ def show_dos(energy_eV, curves, title, filename, *, eom_edges_eV=(), display=Tru
         plt.close(fig)
 
 
-def save_comparison(folder, energy_eV, curves, gaps, eom, *, eom_source='supplied'):
+def save_comparison(folder, energy_eV, curves, gaps, eom, *, eom_source='supplied', reference='HF'):
     """Write the live DOS and the signed edge errors, and return a notebook table."""
     np.savetxt(folder / 'dos.csv', np.column_stack([energy_eV, *curves.values()]), delimiter=',',
-               header=','.join(['energy_minus_HF_midgap_eV', *curves]), comments='')
+               header=','.join([f'energy_minus_{reference}_midgap_eV', *curves]), comments='')
     fields = ('IP_eV', 'EA_eV', 'gap_eV')
     table = ['| Method | IP | EA | Gap | ΔIP | ΔEA | Δgap |',
              '|:---|---:|---:|---:|---:|---:|---:|']
