@@ -18,7 +18,7 @@ def solve_siam(U, nbath, disc_type, solver_type, cc_options=None, log_exp=3.):
     aim = model.AIM.from_hybridization(
         eps_d=-U/2, U=U, hyb=-1j*DELTA0, nbath=nbath,
         disc_type=disc_type, wl=-D, wh=D, log_exp=log_exp, solver_type=solver_type)
-    aim.set(verbose=0, gmres_tol=1e-9)
+    aim.set(verbose=0, gmres_tol=1e-5)
     if cc_options:
         aim.cc_options.update(cc_options)
     aim.kernel(nelec=nbath + 1)
