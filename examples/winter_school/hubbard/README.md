@@ -1,6 +1,6 @@
 # 1D and 2D Hubbard models
 
-Open the notebook in JupyterLab and run the cells in order. Parts 1–4 use the half-filled 1D chain to explore impurity solvers, cluster size, self-consistency, and bath size. Part 5 uses UCCSD on a 2D plaquette to show how the local moments and spin-resolved DOS alternate between neighboring sites. [Workshop notebook](hubbard_chain.ipynb) · [Installation guide](../INSTALL.md)
+Open the notebook and run the cells in order. Parts 1–4 use the half-filled 1D chain to explore impurity solvers, cluster size, self-consistency, and bath size. Part 5 uses UCCSD on a 2D plaquette to show how the local moments and spin-resolved DOS alternate between neighboring sites. [Workshop notebook](hubbard_chain.ipynb) · [Installation guide](../INSTALL.md)
 
 ## Run the 1D calculations from the terminal
 

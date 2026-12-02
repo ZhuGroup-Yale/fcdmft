@@ -6,7 +6,7 @@ Follow the [installation guide](INSTALL.md) and run the readiness check. It shou
 
 ## During the exercise
 
-Activate your workshop environment and run `jupyter lab` from the folder containing this README. Open the notebooks in order, select **Python (fcDMFT workshop)**, and press **Shift+Enter** to run each cell.
+Activate your workshop environment and run `jupyter notebook` from the folder containing this README. Open the notebooks in order. If prompted, select the same kernel you used for the readiness check. Press **Shift+Enter** to run each cell.
 
 | Notebook | What you’ll learn |
 |---|---|

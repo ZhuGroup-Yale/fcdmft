@@ -1,17 +1,48 @@
 # Set up quantum embedding exercise environment
 
-## 1. Prerequisites
+## 1. Choose one starting point
 
-**Using your Day 1 environment?** For Conda, run `conda activate NAME` with your Day 1 environment name. For a virtual environment, run `source /path/to/env/bin/activate` with your Day 1 environment path.
+The workshop uses Python 3.11 or later. MPI is optional.
 
-**Starting fresh?** Run these two commands to create and activate a Python 3.13 environment.
+### A. Use your Day 1 environment
+
+If PySCF and Block2 already work, activate your environment. Replace `NAME` with your Conda environment name.
 
 ```bash
-python3.13 -m venv ~/venvs/fcdmft-workshop
-source ~/venvs/fcdmft-workshop/bin/activate
+conda activate NAME
 ```
 
-The notebooks use Python 3.11 or later and run without MPI. If you already have the packages below, go to step 2.
+If Matplotlib, Jupyter Notebook, and ipykernel are already installed, go straight to section 2. If any are missing, run the command below. This installs the `jupyter-notebook` command in the active environment.
+
+```bash
+python -m pip install matplotlib notebook ipykernel
+```
+
+### B. Install from scratch
+
+Create a Conda environment with Python 3.13, the version used for the fresh-install test.
+
+```bash
+conda create -n fcdmft-workshop python=3.13 pip
+conda activate fcdmft-workshop
+```
+
+Install PySCF, Block2, and the notebook tools using **one** command for your computer.
+
+**Linux, WSL, or Intel Mac**
+
+```bash
+python -m pip install "pyscf==2.15.1" "block2==0.5.4" matplotlib notebook ipykernel
+```
+
+**M-series Mac** — install PySCF from its GitHub release.
+
+```bash
+python -m pip install "pyscf @ https://github.com/pyscf/pyscf/archive/refs/tags/v2.15.1.zip" "block2==0.5.4" matplotlib notebook ipykernel
+```
+
+<details>
+<summary>Tested minimum package versions</summary>
 
 | Package | Tested minimum |
 |---|---:|
@@ -21,52 +52,53 @@ The notebooks use Python 3.11 or later and run without MPI. If you already have 
 | SciPy | 1.13.1 |
 | h5py | 3.11.0 |
 | Matplotlib | 3.8.4 |
-| JupyterLab | 4.4.4 |
 | IPython | 8.30.0 |
 | ipykernel | 6.29.5 |
 | matplotlib-inline | 0.2.2 |
 
-For a fresh Python 3.13 environment, choose one command below. Each installs all the packages in the table. In an existing Day 1 environment, install only the packages you’re missing.
+</details>
 
-**Standard install**
+## 2. Install the workshop packages
 
-```bash
-python -m pip install "pyscf==2.15.1" "block2==0.5.4" matplotlib jupyterlab ipykernel
-```
-
-If PySCF worked on Day 1, keep using it. For a fresh install on an **M-series Mac**, use the command below to install PySCF 2.15.1 from GitHub.
-
-```bash
-python -m pip install "pyscf @ https://github.com/pyscf/pyscf/archive/refs/tags/v2.15.1.zip" "block2==0.5.4" matplotlib jupyterlab ipykernel
-```
-
-## 2. Clone and install fcDMFT and libDMET
-
-With your Python environment active, create a working folder such as `~/marcus-workshop`. Clone both repositories there and install them with pip.
+With your environment active, clone fcDMFT and libDMET into a working folder.
 
 ```bash
 mkdir -p ~/marcus-workshop
 cd ~/marcus-workshop
 git clone https://github.com/ZhuGroup-Yale/fcdmft.git
 git clone https://github.com/gkclab/libdmet_preview.git
-python -m pip install -e ./fcdmft -e ./libdmet_preview
-python -m ipykernel install --sys-prefix --name fcdmft-workshop --display-name "Python (fcDMFT workshop)"
 ```
 
-## 3. Open JupyterLab and check the installation
+Install both checkouts into the active environment.
 
-**In your terminal**
+```bash
+python -m pip install -e ./fcdmft -e ./libdmet_preview
+```
 
-If you opened a new terminal, activate your environment as in step 1. Run these commands to start JupyterLab.
+## 3. Open Jupyter Notebook
+
+The exercises are in the Marcus Winter School repository. If you opened a new terminal, reactivate the environment from section 1.
+
+**Already cloned `Winter-School` on Day 1?** Open a terminal in that checkout and run `git pull`.
+
+**First time using the course repository?** Clone it into your working folder:
 
 ```bash
 cd ~/marcus-workshop
-jupyter lab
+git clone https://github.com/Caltech-Marcus-Center/Winter-School.git
+cd Winter-School
 ```
 
-**In JupyterLab**
+From the root of `Winter-School`, open the quantum embedding lesson:
 
-Create a notebook and select **Python (fcDMFT workshop)** as its kernel. Paste the Python code below into the first cell and press **Shift+Enter**. It loads the periodic driver and checks that FCI and DMRG with Block2 agree for a four-orbital impurity. The first run may take longer while Matplotlib initializes.
+```bash
+cd 2026/05_quantum_embedding
+jupyter notebook
+```
+
+## 4. Check the installation
+
+**In Jupyter Notebook**, create a notebook and select **Python 3 (ipykernel)** if prompted. Paste the code below into its first cell and press **Shift+Enter**. It loads the periodic driver and checks that FCI and DMRG with Block2 agree. The first run may take longer while Matplotlib initializes.
 
 ```python
 import numpy as np
@@ -87,25 +119,4 @@ np.testing.assert_allclose(*values, atol=1e-4, rtol=0)
 print("Workshop ready")
 ```
 
-When the cell prints **Workshop ready**, setup is complete. If Python says it can’t find `fcdmft`, open the **Kernel** menu, choose **Change Kernel**, select **Python (fcDMFT workshop)**, and rerun the cell.
-
-## 4. Open the exercises
-
-Activate your workshop environment. For the course copy, open a terminal in the `Winter-School` folder you cloned on Day 1. If you still need the course materials, run `git clone https://github.com/Caltech-Marcus-Center/Winter-School.git` and then `cd Winter-School`.
-
-Update your copy and start JupyterLab in the quantum embedding lesson folder.
-
-```bash
-git pull
-cd 2026/05_quantum_embedding
-jupyter lab
-```
-
-You can also open the exercises directly from the fcDMFT checkout you installed in section 2.
-
-```bash
-cd ~/marcus-workshop/fcdmft/examples/winter_school
-jupyter lab
-```
-
-Open the notebooks in the order listed in the [exercise overview](README.md).
+When the cell prints **Workshop ready**, use the same kernel to open the notebooks in your `Winter-School/2026/05_quantum_embedding` folder. Follow the order in the [Marcus Winter School exercise overview](https://github.com/Caltech-Marcus-Center/Winter-School/tree/main/2026/05_quantum_embedding).
