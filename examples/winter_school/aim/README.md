@@ -1,6 +1,6 @@
 # Anderson impurity model
 
-Open the [AIM notebook](aim_workshop.ipynb) in JupyterLab and run the cells in order. We choose a flat band with half-bandwidth $D=1$ and hybridization strength $\Delta_0=0.015D$. At half filling, $\mu=0$ and $\epsilon_d=-U/2$. Every DOS plot shows the per-spin impurity spectrum $D A_d(\omega)$ against $(\omega-\mu)/D$.
+Open the [AIM notebook](aim_workshop.ipynb) and run the cells in order. We choose a flat band with half-bandwidth $D=1$ and hybridization strength $\Delta_0=0.015D$. At half filling, $\mu=0$ and $\epsilon_d=-U/2$. Every DOS plot shows the per-spin impurity spectrum $D A_d(\omega)$ against $(\omega-\mu)/D$.
 
 | Part | What students compare | Notebook default |
 |---|---|---|
