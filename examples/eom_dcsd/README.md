@@ -47,17 +47,7 @@ mpiexec -n 2 python "$example"
 The script writes `zno_cderi.h5` and `zno_dos.npz`. The latter contains the energy
 grid in eV and the DOS per hartree, indexed by k-point and then frequency. The
 archived spectrum at Γ gives peaks at 8.806047 and 12.612372 eV, a gap of
-**3.806325 eV** at this mesh and embedding size. To check the fit against the
-included production data, run the following from the repository root.
-
-```python
-import numpy as np
-from fcdmft.eom_dcsd.utils import find_all_peaks
-
-energy, dos = np.loadtxt("examples/eom_dcsd/zno_gamma.csv", delimiter=",", skiprows=1).T
-peaks = find_all_peaks(energy, dos)
-print(min(peaks[peaks > 11.5]) - max(peaks[peaks < 11.5]))
-```
+**3.806325 eV** at this mesh and embedding size. The script prints the Γ gap fitted from the new calculation.
 
 The periodic routines are adapted from the Zhu group's ibDMFT implementation.
 They use the DCSD/EOM kernels in fcDMFT, libDMET IAO and Fourier routines, and
@@ -77,5 +67,4 @@ with the production response tolerances and below 2 × 10⁻¹⁰ hartree with t
 linear solves. The 5³ gap quoted above was fitted from the archived spectrum.
 
 The DCSD, charged EOM, lambda and density-matrix modules were adapted from
-[the PySCF fork used for the paper](https://github.com/Warlocat/pyscf/tree/0b2c9327360e6b3a4c2b7e19aa1c28c03b62a53d/pyscf/cc). Their license and credits are in [LICENSE-PySCF](../../LICENSE-PySCF)
-and [NOTICE-PySCF](../../NOTICE-PySCF).
+[the PySCF fork used for the paper](https://github.com/Warlocat/pyscf/tree/0b2c9327360e6b3a4c2b7e19aa1c28c03b62a53d/pyscf/cc).
