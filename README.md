@@ -39,6 +39,9 @@ Features
 QuickStart
 ----------
 
+For molecular H₂ and periodic ZnO with EOM-DCSD and EOM-DCSD-X, see the
+[examples and installation instructions](examples/eom_dcsd/README.md).
+
 You can find Python scripts for running DMFT calculations in `/fcdmft/examples`.
 For example, in `/fcdmft/examples/Si`, the steps to run a full cell GW+DMFT
 calculation are:

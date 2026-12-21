@@ -2,12 +2,11 @@
 
 ## H₂ from GW50
 
-From the repository root, install the PySCF revision that supplies the restricted
-DCSD ground state and charged EOM equations. Building PySCF from source needs a
-C compiler, CMake and BLAS.
+The restricted DCSD and EOM solvers live in `fcdmft.eom_dcsd`. From the
+repository root, install fcDMFT and the standard PySCF release used here.
 
 ```sh
-python -m pip install 'pyscf @ git+https://github.com/Warlocat/pyscf.git@0b2c9327360e6b3a4c2b7e19aa1c28c03b62a53d'
+python -m pip install 'pyscf==2.12.1' 'numpy==1.26.4' 'scipy==1.15.3'
 python -m pip install -e .
 python examples/eom_dcsd/01-h2.py
 ```
@@ -61,16 +60,22 @@ print(min(peaks[peaks > 11.5]) - max(peaks[peaks < 11.5]))
 ```
 
 The periodic routines are adapted from the Zhu group's ibDMFT implementation.
-They reuse the PySCF DCSD/EOM kernels, libDMET IAO and Fourier routines, and
+They use the DCSD/EOM kernels in fcDMFT, libDMET IAO and Fourier routines, and
 fcDMFT Green’s-function vectors and iterative linear solver. The four small
 basis files contain the Zn or O blocks used by the production run. The O
 orbital basis is from [Ye and Berkelbach (2022)](https://doi.org/10.1021/acs.jctc.1c01099).
 
 ### Numerical checks
 
-H₂ reproduces both tabulated IP/EA pairs. The periodic implementation was
-exercised on a reduced ZnO mesh and on a small periodic H₂ cell with two MPI
-ranks. For a seven-frequency H₂O/STO-3G impurity check, the maximum absolute
+With upstream PySCF 2.12.1, H₂ reproduced both tabulated IP/EA pairs and
+periodic H₂ reproduced the reference DOS on two MPI ranks. A fresh ZnO run
+on a 2 × 1 × 1 mesh (18 occupied and 49 virtual embedding orbitals) reproduced
+the earlier DOS at 0.33 and 0.48 hartree within 0.005% at both k-points.
+For a seven-frequency H₂O/STO-3G impurity check, the maximum absolute
 self-energy difference from the production solver was below 0.0005 hartree
 with the production response tolerances and below 2 × 10⁻¹⁰ hartree with tight
 linear solves. The 5³ gap quoted above was fitted from the archived spectrum.
+
+The DCSD, charged EOM, lambda and density-matrix modules were adapted from
+[the PySCF fork used for the paper](https://github.com/Warlocat/pyscf/tree/0b2c9327360e6b3a4c2b7e19aa1c28c03b62a53d/pyscf/cc). Their license and credits are in [LICENSE-PySCF](../../LICENSE-PySCF)
+and [NOTICE-PySCF](../../NOTICE-PySCF).

@@ -3,7 +3,7 @@ import numpy as np
 from scipy import linalg
 from mpi4py import MPI
 from fcdmft.solver import ccgf, gmres
-from pyscf.cc import dcsd, eom_rdcsd
+from . import dcsd, eom_rdcsd
 from . import exchange
 
 

@@ -1,9 +1,9 @@
 """Molecular EOM-DCSD variant: DCSD coefficients with is_dcsd=False.
 
 The ground-state DCSD object is unchanged. Only EOM intermediate construction
-uses the alternate boolean branch. Kept separate from the shared PySCF source.
+uses the alternate boolean branch.
 """
-from pyscf.cc import eom_rdcsd
+from . import eom_rdcsd
 
 
 class _VariantIMDS(eom_rdcsd._IMDS):

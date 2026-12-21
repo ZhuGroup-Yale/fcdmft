@@ -1,7 +1,7 @@
 """Vertical IP and EA of GW50 H2 with EOM-DCSD and EOM-DCSD-X."""
 import numpy as np
 from pyscf import gto, scf
-from pyscf.cc import dcsd, eom_rdcsd
+from fcdmft.eom_dcsd import dcsd, eom_rdcsd
 from pyscf.data.nist import HARTREE2EV
 from fcdmft import eom_dcsd
 
