@@ -1,5 +1,16 @@
 # EOM-DCSD and EOM-DCSD-X
 
+## Authors
+
+**Jieru Chen, Chaoqun Zhang, Jiachen Li, and Tianyu Zhu**
+
+This code accompanies *Equation-of-Motion Distinguishable Cluster Theory for Charged
+Excitations from Molecules to Solids*. Jieru Chen and Chaoqun Zhang contributed
+equally to the paper. Tianyu Zhu is the corresponding author.
+
+The DCSD and EOM-DCSD modules credit Chaoqun Zhang and Tianyu Zhu. The periodic
+ibDET modules credit Jiachen Li and Tianyu Zhu.
+
 ## H₂ from GW50
 
 The restricted DCSD and EOM solvers live in `fcdmft.eom_dcsd`. From the
@@ -24,12 +35,14 @@ attachment eigenvalue.
 ## Zinc-blende ZnO
 
 The example builds range-separated density-fitting integrals and solves periodic
-KRHF on a Γ-centered 5 × 5 × 5 mesh. It embeds one primitive cell with static,
+KRHF on a Γ-centered 5 × 5 × 5 mesh. `fcdmft.ibdet.build_embedding` embeds one primitive cell with static,
 dynamical and one-index MP2 natural-orbital baths, selecting 65 occupied and
 195 virtual orbitals. The impurity solver uses DCSD amplitudes and their lambda
 equations with exchange-restored IP and EA Green’s functions. The final step
 assembles the self-energy and evaluates the k-resolved density of states. For
-ordinary EOM-DCSD, pass `exchange_restored=False` to `embedded_spectrum`.
+ordinary EOM-DCSD, pass `exchange_restored=False` to `impurity_sigma`.
+To use another solver, give it `embedding.mf` and pass its retarded fragment
+self-energy to `embedding.density_of_states(omega, eta, sigma)`.
 
 Install libDMET and mpi4py with an MPI runtime. From the repository root, run
 the script in a new directory on shared scratch. The 260-orbital calculation is

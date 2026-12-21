@@ -1,4 +1,15 @@
-"""Vertical IP and EA of GW50 H2 with EOM-DCSD and EOM-DCSD-X."""
+#!/usr/bin/env python
+#
+# Author: Chaoqun Zhang
+#         Tianyu Zhu
+#
+
+"""Vertical ionization energy and electron affinity of GW50 H2.
+
+Compare EOM-DCSD and EOM-DCSD-X using the same restricted DCSD
+ground state at a bond length of 0.7430 angstrom.
+"""
+
 import numpy as np
 from pyscf import gto, scf
 from fcdmft.eom_dcsd import dcsd, eom_rdcsd

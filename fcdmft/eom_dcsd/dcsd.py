@@ -14,15 +14,17 @@
 # limitations under the License.
 #
 # Adapted for fcDMFT to use its packaged DCSD modules.
-# Author: Qiming Sun <osirpt.sun@gmail.com>
+#
+# Author: Qiming Sun <osirpt.sun@gmail.com> (PySCF)
+#         Chaoqun Zhang (DCSD)
+#         Tianyu Zhu
 #
 
-'''
-RCCSD for real integrals
-8-fold permutation symmetry has been used
-(ij|kl) = (ji|kl) = (kl|ij) = ...
-'''
+"""Restricted distinguishable cluster singles and doubles (DCSD).
 
+Update the ground-state amplitudes using real two-electron integrals
+with eightfold permutation symmetry in chemist's notation.
+"""
 
 import ctypes
 from functools import reduce

@@ -1,4 +1,16 @@
+#!/usr/bin/env python
 # Adapted from the Zhu group ibDMFT implementation (GPL-3.0).
+#
+# Author: Jiachen Li
+#         Tianyu Zhu
+#
+
+"""Density-fitted two-electron integrals for periodic fragments.
+
+Transform the three-index factors to fragment orbitals and sum their
+contributions over momentum transfers across MPI ranks.
+"""
+
 import h5py
 import numpy as np
 from scipy.linalg.blas import zgemm

@@ -1,8 +1,15 @@
-"""Molecular EOM-DCSD variant: DCSD coefficients with is_dcsd=False.
+#!/usr/bin/env python
+#
+# Author: Chaoqun Zhang
+#         Tianyu Zhu
+#
 
-The ground-state DCSD object is unchanged. Only EOM intermediate construction
-uses the alternate boolean branch.
+"""Exchange-restored IP and EA intermediates for EOM-DCSD-X.
+
+Use the DCSD ground-state amplitudes and restore exchange when building
+the ionization and electron-attachment intermediates.
 """
+
 from . import eom_rdcsd
 
 

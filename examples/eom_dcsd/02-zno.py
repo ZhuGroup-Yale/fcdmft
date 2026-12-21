@@ -1,10 +1,23 @@
-"""Zinc-blende ZnO, 5x5x5 KRHF and the 65o/195v HF+DCGF-X spectrum."""
+#!/usr/bin/env python
+#
+# Author: Jiachen Li (ibDET)
+#         Chaoqun Zhang (EOM-DCSD)
+#         Tianyu Zhu
+#
+
+"""EOM-DCSD-X spectrum of zinc-blende ZnO with periodic ibDET.
+
+Embed 65 occupied and 195 virtual orbitals on a 5 x 5 x 5 KRHF mesh,
+compute the k-resolved density of states, and fit the gap at Gamma.
+"""
+
 from pathlib import Path
 import numpy as np
 from mpi4py import MPI
 from pyscf.pbc import gto, scf
-from fcdmft.eom_dcsd.periodic import embedded_spectrum
-from fcdmft.eom_dcsd.utils import find_all_peaks
+from fcdmft.ibdet import build_embedding
+from fcdmft.eom_dcsd.greens import impurity_sigma
+from fcdmft.utils.spectrum import find_all_peaks
 
 basis = Path(__file__).resolve().parent / 'basis'
 cell = gto.Cell()
@@ -48,10 +61,13 @@ kmf.mo_coeff, kmf.mo_energy, kmf.mo_occ, kmf.e_tot = comm.bcast(state)
 kmf.converged = True
 kmf.with_df._cderi = cderi
 
+minao = {'Zn': str(basis / 'cc-pvdz-pp-minao.dat'), 'O': 'gth-szv'}
+embedding = build_embedding(kmf, minao, nocc=65, nvir=195)
 omega = np.linspace(0.25, 0.55, 151)
-dos = embedded_spectrum(kmf, {'Zn': str(basis / 'cc-pvdz-pp-minao.dat'), 'O': 'gth-szv'},
-                        omega, 0.2/27.211386, np.linspace(0.25, 0.45, 11),
-                        np.linspace(0.40, 0.55, 11), nocc=65, nvir=195)
+eta = 0.2 / 27.211386
+sigma = impurity_sigma(embedding.mf, omega, eta, ip_samples=np.linspace(0.25, 0.45, 11),
+                       ea_samples=np.linspace(0.40, 0.55, 11))
+dos = embedding.density_of_states(omega, eta, sigma)
 if comm.rank == 0:
     np.savez('zno_dos.npz', energy_eV=omega*27.211386, dos_k=dos)
     peaks = find_all_peaks(omega * 27.211386, dos[0])

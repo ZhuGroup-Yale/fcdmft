@@ -14,16 +14,17 @@
 # limitations under the License.
 #
 # Adapted for fcDMFT to use its packaged DCSD modules.
-# Author: Qiming Sun <osirpt.sun@gmail.com>
+#
+# Author: Qiming Sun <osirpt.sun@gmail.com> (PySCF)
+#         Chaoqun Zhang (DCSD)
+#         Tianyu Zhu
 #
 
-'''
-Restricted DCSD implementation for real integrals.  Permutation symmetry for
-the 4-index integrals (ij|kl) = (ij|lk) = (ji|kl) are assumed.
+"""Lambda equations for restricted DCSD.
 
-Note MO integrals are treated in chemist's notation
-'''
-
+Build the intermediates and iterate the left singles and doubles
+amplitudes using real two-electron integrals in chemist's notation.
+"""
 
 from functools import reduce
 import numpy

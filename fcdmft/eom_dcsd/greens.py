@@ -1,4 +1,15 @@
-"""Restricted DCSD impurity self-energy with projected IP and EA resolvents."""
+#!/usr/bin/env python
+#
+# Author: Chaoqun Zhang
+#         Tianyu Zhu
+#
+
+"""Retarded impurity self-energy from restricted EOM-DCSD.
+
+Project the IP and EA resolvents onto sampled response vectors and
+combine them into the fragment Green's function.
+"""
+
 import numpy as np
 from scipy import linalg
 from mpi4py import MPI

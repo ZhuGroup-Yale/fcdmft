@@ -1,27 +1,22 @@
+#!/usr/bin/env python
 # Adapted from the Zhu group ibDMFT implementation (GPL-3.0).
+#
+# Author: Jiachen Li
+#         Tianyu Zhu
+#
+
+"""Restricted Hartree-Fock Hamiltonian in the fragment basis.
+
+Project the periodic Fock matrix and form the fragment core Hamiltonian
+from the density and transformed two-electron integrals.
+"""
+
 import numpy as np
 import scipy.linalg
 from mpi4py import MPI
 from pyscf import ao2mo, gto, scf
 from pyscf.pbc.mpitools.mpi_helper import safeBcastInPlace
-from .emb_eri_transform import embedding_eri
-comm = MPI.COMM_WORLD
-
-
-def select_natural_orbitals(ao, energies, dm, count, virtual, extra_virtual=0):
-    """Select natural orbitals and diagonalize the Fock matrix within them."""
-    if extra_virtual:
-        # The production selection adds the low-lying canonical weight on each cycle.
-        count_extra = min(extra_virtual, len(dm))
-        idx = np.arange(count_extra)
-        dm[idx, idx] += 1.0 / count_extra
-    _, vectors = np.linalg.eigh(dm)
-    selected = vectors[:, ::-1][:, :count] if virtual else vectors[:, :count]
-    fock = selected.T @ (energies[:, None] * selected)
-    _, rotation = np.linalg.eigh(fock)
-    result = np.ascontiguousarray(ao @ selected @ rotation)
-    safeBcastInPlace(comm, result)
-    return result
+from .integrals import embedding_eri
 
 
 def projected_rhf(kmf, nelectron, coeff_k, iao_k, coeff_r, integrals):
@@ -44,7 +39,7 @@ def projected_rhf(kmf, nelectron, coeff_k, iao_k, coeff_r, integrals):
     mol.incore_anyway = True
     mf = scf.RHF(mol)
     mf.mo_energy, mf.mo_coeff = scipy.linalg.eigh(fock)
-    safeBcastInPlace(comm, mf.mo_coeff)
+    safeBcastInPlace(MPI.COMM_WORLD, mf.mo_coeff)
     mf.mo_occ = mf.get_occ()
     if integrals:
         norb = fock.shape[0]

@@ -14,10 +14,17 @@
 # limitations under the License.
 #
 # Adapted for fcDMFT to use its packaged DCSD modules.
-# Author: Chaoqun Zhang <cq_zhang@outlook.com>
-#         Qiming Sun <osirpt.sun@gmail.com>
+#
+# Author: Qiming Sun <osirpt.sun@gmail.com> (PySCF)
+#         Chaoqun Zhang <cq_zhang@outlook.com> (EOM-DCSD)
+#         Tianyu Zhu
 #
 
+"""Equation-of-motion solvers for restricted DCSD.
+
+Build intermediates and matrix-vector products for ionization, electron
+attachment, and neutral singlet and triplet excitations.
+"""
 
 import numpy as np
 

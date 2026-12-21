@@ -14,9 +14,17 @@
 # limitations under the License.
 #
 # Adapted for fcDMFT to use its packaged DCSD modules.
-# Author: Qiming Sun <osirpt.sun@gmail.com>
+#
+# Author: Qiming Sun <osirpt.sun@gmail.com> (PySCF)
+#         Chaoqun Zhang (DCSD)
+#         Tianyu Zhu
 #
 
+"""One- and two-particle density matrices for restricted DCSD.
+
+Combine the ground-state and lambda amplitudes to obtain spin-traced
+densities in the molecular-orbital or atomic-orbital basis.
+"""
 
 import numpy
 from pyscf import lib
