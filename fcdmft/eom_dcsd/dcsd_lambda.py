@@ -30,7 +30,6 @@ from functools import reduce
 import numpy
 from pyscf import lib
 from pyscf.lib import logger
-from . import dcsd
 from pyscf.cc.ccsd_lambda import _cp
 from pyscf.cc import ccsd_lambda
 from pyscf.cc import _ccsd
@@ -44,7 +43,6 @@ def kernel(mycc, eris=None, t1=None, t2=None, l1=None, l2=None,
 
 # l2, t2 as ijab
 def make_intermediates(mycc, t1, t2, eris):
-    p_alpha, p_beta, p_gamma, p_delta, is_dcsd = dcsd.cc_parameter(mycc)
     log = logger.Logger(mycc.stdout, mycc.verbose)
     nocc, nvir = t1.shape
     foo = eris.fock[:nocc,:nocc]
@@ -154,7 +152,7 @@ def make_intermediates(mycc, t1, t2, eris):
         eris_voov = _cp(eris.ovvo[:,p0:p1]).transpose(1,0,3,2)
         tau = t2[:,:,p0:p1] + numpy.einsum('ia,jb->ijab', t1[:,p0:p1], t1)
         woooo += lib.einsum('cijd,klcd->ijkl', eris_voov, tau)
-        tau = t2[:,:,p0:p1] * p_gamma + numpy.einsum('ia,jb->ijab', t1[:,p0:p1], t1)
+        tau = numpy.einsum('ia,jb->ijab', t1[:,p0:p1], t1)
         woooo_p += lib.einsum('cijd,klcd->ijkl', eris_voov, tau)
         tau = None
 
@@ -162,13 +160,13 @@ def make_intermediates(mycc, t1, t2, eris):
         tmpw4 = numpy.einsum('ckld,ld->kc', g2voov, t1)
         tmp = lib.einsum('ckja,kjcb->ba', g2voov, t2[:,:,p0:p1])
         w1 -= tmp
-        w1_p -= tmp * p_alpha
+        w1_p -= tmp * 0.5
         tmp = numpy.einsum('ja,jb->ba', tmpw4, t1)
         w1[:,p0:p1] -= tmp
         w1_p[:,p0:p1] -= tmp
         tmp = lib.einsum('jkbc,bikc->ij', t2[:,:,p0:p1], g2voov)
         w2 += tmp
-        w2_p += tmp * p_beta
+        w2_p += tmp * 0.5
         tmp = numpy.einsum('ib,jb->ij', tmpw4, t1[:,p0:p1])
         w2 += tmp
         w2_p += tmp
@@ -189,17 +187,10 @@ def make_intermediates(mycc, t1, t2, eris):
         wVOov += VOov
         wvOOv += vOOv
 
-        if is_dcsd:
-            VOov_p  = lib.einsum('bjld,klcd->bjkc', eris_voov*2, t2)
-            VOov_p -= lib.einsum('bjld,kldc->bjkc', eris_voov, t2)
-            VOov_p += eris_voov
-            vOOv_p = -_cp(eris.oovv[:,:,p0:p1]).transpose(2,1,0,3)
-        else:
-            VOov_p  = lib.einsum('bjld,klcd->bjkc', g2voov, t2) * p_delta
-            VOov_p -= lib.einsum('bjld,kldc->bjkc', eris_voov, t2) * p_delta
-            VOov_p += eris_voov
-            vOOv_p = lib.einsum('bljd,kldc->bjkc', eris_voov, t2) * p_delta
-            vOOv_p -= _cp(eris.oovv[:,:,p0:p1]).transpose(2,1,0,3)
+        VOov_p  = lib.einsum('bjld,klcd->bjkc', eris_voov*2, t2)
+        VOov_p -= lib.einsum('bjld,kldc->bjkc', eris_voov, t2)
+        VOov_p += eris_voov
+        vOOv_p = -_cp(eris.oovv[:,:,p0:p1]).transpose(2,1,0,3)
         wVOov_p += VOov_p
         wvOOv_p += vOOv_p
         imds.wVOov_p[p0:p1] = wVOov_p
@@ -247,7 +238,6 @@ def make_intermediates(mycc, t1, t2, eris):
 # update L1, L2
 def update_lambda(mycc, t1, t2, l1, l2, eris=None, imds=None):
     if imds is None: imds = make_intermediates(mycc, t1, t2, eris)
-    p_alpha, p_beta, p_gamma, p_delta, is_dcsd = dcsd.cc_parameter(mycc)
     time0 = logger.process_clock(), logger.perf_counter()
     log = logger.Logger(mycc.stdout, mycc.verbose)
     nocc, nvir = t1.shape
@@ -261,8 +251,8 @@ def update_lambda(mycc, t1, t2, l1, l2, eris=None, imds=None):
     theta = None
     mba1 = numpy.einsum('jc,jb->bc', l1, t1) + mba
     mij1 = numpy.einsum('kb,jb->kj', l1, t1) + mij
-    mba1_p = numpy.einsum('jc,jb->bc', l1, t1) + mba * p_alpha
-    mij1_p = numpy.einsum('kb,jb->kj', l1, t1) + mij * p_beta
+    mba1_p = numpy.einsum('jc,jb->bc', l1, t1) + mba * 0.5
+    mij1_p = numpy.einsum('kb,jb->kj', l1, t1) + mij * 0.5
     mia1 = t1 + numpy.einsum('kc,jkbc->jb', l1, t2) * 2
     mia1 -= numpy.einsum('kc,jkcb->jb', l1, t2)
     mia1 -= reduce(numpy.dot, (t1, l1.T, t1))
@@ -302,7 +292,6 @@ def update_lambda(mycc, t1, t2, l1, l2, eris=None, imds=None):
     l2tau = lib.einsum('ijcd,klcd->ijkl', l2, tau)
     tau = None
     tau_p = numpy.einsum('ia,jb->ijab', t1, t1)
-    tau_p += t2*p_gamma
     l2tau_p = lib.einsum('ijcd,klcd->ijkl', l2, tau_p)
     tau_p = None
     l2t1 = lib.einsum('jidc,kc->ijkd', l2, t1)

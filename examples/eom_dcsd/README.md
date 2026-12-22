@@ -83,5 +83,5 @@ self-energy difference from the production solver was below 0.0005 hartree
 with the production response tolerances and below 2 × 10⁻¹⁰ hartree with tight
 linear solves.
 
-The DCSD, charged EOM, lambda and density-matrix modules were adapted from
+The DCSD, charged EOM and lambda modules were adapted from
 [the PySCF fork used for the paper](https://github.com/Warlocat/pyscf/tree/0b2c9327360e6b3a4c2b7e19aa1c28c03b62a53d/pyscf/cc).
