@@ -16,10 +16,10 @@ import scipy.linalg
 from mpi4py import MPI
 from pyscf import ao2mo, gto, scf
 from pyscf.pbc.mpitools.mpi_helper import safeBcastInPlace
-from .integrals import embedding_eri
+from .integrals import get_emb_eri
 
 
-def projected_rhf(kmf, nelectron, coeff_k, iao_k, coeff_r, integrals):
+def make_mf_cas_kpoint(kmf, nelectron, coeff_k, iao_k, coeff_r, integrals):
     """Project the canonical KRHF Fock matrix into orthogonal fragment orbitals."""
     overlap = np.asarray(kmf.get_ovlp())
     # T[k] = <canonical orbital k | fragment orbital>. The Fourier
@@ -43,7 +43,7 @@ def projected_rhf(kmf, nelectron, coeff_k, iao_k, coeff_r, integrals):
     mf.mo_occ = mf.get_occ()
     if integrals:
         norb = fock.shape[0]
-        eri = embedding_eri(kmf, iao_k, (coeff_r, coeff_r))
+        eri = get_emb_eri(kmf, iao_k, (coeff_r, coeff_r))
         mf._eri = ao2mo.restore(8, eri, norb)
         density = project_diagonal(kmf.mo_occ)
         vj, vk = scf.hf.dot_eri_dm(mf._eri, density, hermi=1)

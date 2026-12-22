@@ -18,7 +18,7 @@ from libdmet.basis_transform import make_basis
 from libdmet.system import lattice
 
 
-def k_to_supercell(cell, kpts, mat_k, stripe_only=False):
+def FT_k_to_R(cell, kpts, mat_k, stripe_only=False):
     """Transform k-point matrices to the supercell, or just its first cell column."""
     _, phase = k2gamma.get_phase(cell, kpts)
     nk, nao, _ = mat_k.shape
@@ -29,7 +29,7 @@ def k_to_supercell(cell, kpts, mat_k, stripe_only=False):
     return matrix.reshape(nk * nao, nk * nao)
 
 
-def supercell_to_k(cell, kpts, mat_R, stripe_only=False):
+def FT_R_to_k(cell, kpts, mat_R, stripe_only=False):
     """Transform a supercell matrix or its first cell column back to k-points."""
     _, phase = k2gamma.get_phase(cell, kpts)
     nk, nao = len(kpts), cell.nao_nr()
@@ -40,7 +40,7 @@ def supercell_to_k(cell, kpts, mat_R, stripe_only=False):
     return einsum('Rk, RiSj, Sk -> kij', phase.conj(), matrix, phase)
 
 
-def coefficients_to_k(cell, kpts, mat_R):
+def FT_half_R_to_k(cell, kpts, mat_R):
     """Fourier transform the AO rows of supercell orbital coefficients."""
     _, phase = k2gamma.get_phase(cell, kpts)
     coefficients = mat_R.reshape(len(kpts), cell.nao_nr(), -1)

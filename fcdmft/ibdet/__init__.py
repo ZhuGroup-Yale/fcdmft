@@ -6,9 +6,9 @@
 
 """Periodic ibDET for a primitive-cell fragment.
 
-Exports Embedding and build_embedding for use with a fragment solver.
+Exports Embedding and make_embedding for use with a fragment solver.
 """
 
-from .embedding import Embedding, build_embedding
+from .embedding import Embedding, build_embedding, make_embedding
 
-__all__ = ["Embedding", "build_embedding"]
+__all__ = ["Embedding", "make_embedding", "build_embedding"]

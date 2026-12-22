@@ -15,10 +15,10 @@ import numpy as np
 from mpi4py import MPI
 from pyscf.lib import einsum
 from pyscf.pbc.mpitools.mpi_helper import safeBcastInPlace
-from .integrals import embedding_eri
+from .integrals import get_emb_eri
 
 
-def mixed_density(kmf, super_mf, initial, ao_proj, iao_k, iao_r, overlap, occupied):
+def get_mixed_mp2_dm(kmf, super_mf, initial, ao_proj, iao_k, iao_r, overlap, occupied):
     """Correlate one supercell index with three fragment indices.
 
     For the occupied bath use (Ia|jb), with I a supercell occupied orbital.
@@ -42,7 +42,7 @@ def mixed_density(kmf, super_mf, initial, ao_proj, iao_k, iao_r, overlap, occupi
     def pair(o, v):
         return ((to_iao @ o)[None], (to_iao @ v)[None])
 
-    integrals = embedding_eri(kmf, iao_k, pair(left_o, left_v), pair(occ, vir))
+    integrals = get_emb_eri(kmf, iao_k, pair(left_o, left_v), pair(occ, vir))
     denom_left = left_eo[:, None] - left_ev
     denom_right = eps_o[:, None] - eps_v
     t = integrals / (denom_left[:, :, None, None] + denom_right)
@@ -54,7 +54,7 @@ def mixed_density(kmf, super_mf, initial, ao_proj, iao_k, iao_r, overlap, occupi
     return left_v, left_ev, block + block.T
 
 
-def select_natural_orbitals(ao, energies, dm, count, virtual, extra_virtual=0):
+def make_casno(ao, energies, dm, count, virtual, extra_virtual=0):
     """Select natural orbitals and diagonalize the Fock matrix within them."""
     if extra_virtual:
         # The production selection adds the low-lying canonical weight on each cycle.

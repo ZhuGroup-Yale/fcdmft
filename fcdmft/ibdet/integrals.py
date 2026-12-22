@@ -33,7 +33,7 @@ def get_naoaux(df):
         return max(dimension(pair) for pair in handle['j3c'].values())
 
 
-def embedding_eri(kmf, iao_k, left, right=None):
+def get_emb_eri(kmf, iao_k, left, right=None):
     """Transform density-fitting factors for (pq|rs) and sum over momentum transfer.
 
     Each pair contains two supercell orbital coefficient matrices in the IAO
