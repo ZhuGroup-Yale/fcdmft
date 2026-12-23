@@ -1553,7 +1553,7 @@ def cc_rdm(mf, ao_orbs=None, cas=False, casno='gw', composite=False,
 
 def dc_rdm(mf, ao_orbs=None, cas=False, casno='gw', composite=False,
            thresh=5e-3, nvir_act=None, nocc_act=None, load_cas=False):
-    from fcdmft.eom_dcsd import dcsd
+    from fcdmft.solver.dcsd import dcsd
     '''Calculate DCSD GF matrix in the AO basis'''
     if ao_orbs is None:
         nmo = mf.mo_coeff.shape[0]
